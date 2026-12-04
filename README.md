@@ -11,7 +11,7 @@ backend/                  Maven 后端聚合工程
   gateway/                 Spring Cloud Gateway 数据面
 docker-compose.yml         可选的本地 PostgreSQL
 workflow/SKILL.md          分发给 LLM 用户的应用构建 Skill
-scripts/                   Skill 调用的中台生命周期上报脚本
+workflow/scripts/          Skill 调用的中台生命周期上报脚本
 AI 中台 · 控制台原型.html  原型参考
 ```
 
@@ -45,7 +45,7 @@ Spring Cloud Gateway 适合原型要求的 Host/Path 路由和 Actuator 管理�
 
 ## 将构建 Skill 分发给用户
 
-将 `workflow/SKILL.md` 和 `scripts/platform_workflow.py` 一起提供给用户的 LLM。脚本使用标准库 Python，通过 `PLATFORM_API_URL`、`PLATFORM_TOKEN`、`PLATFORM_PUBLIC_BASE_URL` 和 `PLATFORM_GATEWAY_HOST` 配置中台接入；支持创建应用/构建记录、上报步骤与日志、管理 TODO、发布 Gitee/前后端地址及项目路径网关路由。生产令牌应由平台安全地签发和保管。
+将 `workflow/` 目录整体提供给用户的 LLM，其中包含 `SKILL.md` 和 `scripts/platform_workflow.py`。脚本使用标准库 Python，通过 `PLATFORM_API_URL`、`PLATFORM_TOKEN`、`PLATFORM_PUBLIC_BASE_URL` 和 `PLATFORM_GATEWAY_HOST` 配置中台接入；支持创建应用/构建记录、上报步骤与日志、管理 TODO、发布 Gitee/前后端地址及项目路径网关路由。生产令牌应由平台安全地签发和保管。
 
 构建详情页按新控制台原型展示 LLM/Skill 阶段、平台部署阶段、TODO、可筛选日志和最终交付地址。
 

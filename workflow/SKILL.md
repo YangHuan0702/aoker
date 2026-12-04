@@ -1,6 +1,6 @@
 # 内部应用构建与发布 Skill
 
-> 将本文件与 `scripts/platform_workflow.py` 一起交给用户安装到其 LLM 工作区。该 Skill 用于从自然语言需求生成内部应用，并通过 AI 中台记录完整构建生命周期、发布地址和网关路由。
+> 将本文件与 `workflow/scripts/platform_workflow.py` 一起交给用户安装到其 LLM 工作区。该 Skill 用于从自然语言需求生成内部应用，并通过 AI 中台记录完整构建生命周期、发布地址和网关路由。
 
 ## 0. 工作原则
 
@@ -34,7 +34,7 @@
 - `app-id` 使用小写字母、数字和连字符；创建后保持稳定。
 - `app.yaml` 描述应用名、负责人、部门、用途、资源档位、数据库需求和数据权限。不要添加平台未支持的声明。
 - 应用对外通过平台规定的端口提供服务，并实现 `GET /healthz`。
-- 当前 Skill 的 Python 上报工具在随附文件 `scripts/platform_workflow.py`。需要 Python 3.9+，仅使用标准库。
+- 当前 Skill 的 Python 上报工具在随附文件 `workflow/scripts/platform_workflow.py`。需要 Python 3.9+，仅使用标准库。
 - 示例命令中的 `--owner`、`--department` 必须来自用户提供或平台身份上下文，不能猜测。
 
 ## 3. 中台连接配置
@@ -59,7 +59,7 @@ export PLATFORM_GATEWAY_HOST="ai-platform.example.internal"
 3. 名称和标识确认后，立即在开始任何代码生成前创建中台应用和构建记录：
 
 ```bash
-python scripts/platform_workflow.py start \
+python workflow/scripts/platform_workflow.py start \
   --name "销售周报查询" --app-id sales-weekly-report \
   --owner hong.gildong --department 销售运营 \
   --description "按区域查看每周销售汇总" --tier small
@@ -70,9 +70,9 @@ python scripts/platform_workflow.py start \
 开始编码前，LLM 必须根据需求、验收标准、技术栈、数据权限、测试和部署约束整理可执行 TODO，并逐项上报。TODO 标识使用稳定的小写英文 kebab-case，标题清晰具体；不要照抄阶段骨架作为 TODO，也不要添加与项目无关的模板任务。构建中发现的新工作也要新增 TODO。每项开始时更新为 `IN_PROGRESS`，完成后更新为 `DONE`；受阻时更新为 `BLOCKED` 并记录原因。示例：
 
 ```bash
-python scripts/platform_workflow.py todo --build-id "$BUILD_ID" --todo-id confirm-report-fields --status OPEN --message "确认周报展示字段与筛选条件"
-python scripts/platform_workflow.py todo --build-id "$BUILD_ID" --todo-id confirm-report-fields --status IN_PROGRESS --message "确认周报展示字段与筛选条件"
-python scripts/platform_workflow.py todo --build-id "$BUILD_ID" --todo-id confirm-report-fields --status DONE --message "确认周报展示字段与筛选条件"
+python workflow/scripts/platform_workflow.py todo --build-id "$BUILD_ID" --todo-id confirm-report-fields --status OPEN --message "确认周报展示字段与筛选条件"
+python workflow/scripts/platform_workflow.py todo --build-id "$BUILD_ID" --todo-id confirm-report-fields --status IN_PROGRESS --message "确认周报展示字段与筛选条件"
+python workflow/scripts/platform_workflow.py todo --build-id "$BUILD_ID" --todo-id confirm-report-fields --status DONE --message "确认周报展示字段与筛选条件"
 ```
 
 `todo` 命令通过平台构建记录接口新增或更新 TODO；不要直接修改数据库或仅在最终回复中列出任务。步骤状态与 TODO 状态相互独立，步骤成功不会自动完成同名 TODO。
@@ -93,10 +93,10 @@ python scripts/platform_workflow.py todo --build-id "$BUILD_ID" --todo-id confir
 例如：
 
 ```bash
-python scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id repository-create --status RUNNING --message "正在从内部脚手架创建仓库"
-python scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id repository-create --status SUCCESS --message "仓库已创建并完成初始文件生成"
-python scripts/platform_workflow.py log --build-id "$BUILD_ID" --level INFO --message "需求范围和 app.yaml 必填项已确认"
-python scripts/platform_workflow.py todo --build-id "$BUILD_ID" --todo-id accessibility-review --status OPEN --message "检查键盘操作与页面可访问性"
+python workflow/scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id repository-create --status RUNNING --message "正在从内部脚手架创建仓库"
+python workflow/scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id repository-create --status SUCCESS --message "仓库已创建并完成初始文件生成"
+python workflow/scripts/platform_workflow.py log --build-id "$BUILD_ID" --level INFO --message "需求范围和 app.yaml 必填项已确认"
+python workflow/scripts/platform_workflow.py todo --build-id "$BUILD_ID" --todo-id accessibility-review --status OPEN --message "检查键盘操作与页面可访问性"
 ```
 
 完成仓库准备后，按实际技术栈分别生成后端和前端，并为每阶段持续上报日志。自检至少覆盖前端生产构建、后端编译/测试、`/healthz`、配置字段、密钥扫描和主要功能示例。LLM 构建完成后将代码推送到 Gitee，记录真实仓库 URL、分支和 commit；不要把“本地完成”当作推送成功。
@@ -114,9 +114,9 @@ python scripts/platform_workflow.py todo --build-id "$BUILD_ID" --todo-id access
 若部署平台提供配置校验、镜像构建、安全扫描或健康检查状态，也要作为平台阶段逐一上报（`step-id` 使用稳定的英文标识，标题用可读中文），不能把所有过程压成一个“部署成功”。后端与前端分别获得真实可访问地址后，记录在构建日志和最终发布命令中。通过 `curl` 或平台健康检查确认其可用，未验证的地址不得作为成功交付。
 
 ```bash
-python scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id backend-deploy --phase PIPELINE --status RUNNING --message "正在部署后端"
-python scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id backend-deploy --phase PIPELINE --status SUCCESS --message "后端健康检查通过"
-python scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id frontend-deploy --phase PIPELINE --status SUCCESS --message "前端页面可访问"
+python workflow/scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id backend-deploy --phase PIPELINE --status RUNNING --message "正在部署后端"
+python workflow/scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id backend-deploy --phase PIPELINE --status SUCCESS --message "后端健康检查通过"
+python workflow/scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id frontend-deploy --phase PIPELINE --status SUCCESS --message "前端页面可访问"
 ```
 
 ### 阶段 D：发布网关并完成交付
@@ -130,7 +130,7 @@ python scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id fronte
 5. 上报网关发布阶段成功并保存实际交付地址。项目任务 TODO 只记录实际工程任务；Gitee 和访问地址保存在交付字段并在最终回复中提供，平台不预置“创建网关”或“回报地址”这类固定 TODO。
 
 ```bash
-python scripts/platform_workflow.py publish --build-id "$BUILD_ID" \
+python workflow/scripts/platform_workflow.py publish --build-id "$BUILD_ID" \
   --gitee-url "https://gitee.com/company/sales-weekly-report" \
   --commit "<真实 commit SHA>" --branch main \
   --frontend-url "https://frontend.example.internal" \
@@ -144,7 +144,7 @@ python scripts/platform_workflow.py publish --build-id "$BUILD_ID" \
 任何阶段失败时立即上报 `FAILED`、失败摘要和可操作的错误日志，并保留未完成 TODO：
 
 ```bash
-python scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id frontend-build --status FAILED --message "TypeScript 编译失败：缺少字段类型"
+python workflow/scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id frontend-build --status FAILED --message "TypeScript 编译失败：缺少字段类型"
 ```
 
 代码、配置或测试问题可以自行修复并重新执行，最多自动重试 3 次；每次修复和重试都要追加日志，不覆盖原始错误。平台权限、配额、仓库权限、网络或平台服务问题停止重试，保留构建失败状态并告知用户联系平台管理员。失败后不得注册/发布网关路由，也不能给出伪造的访问地址。
@@ -154,7 +154,7 @@ python scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id fronte
 先从 Gitee 克隆已有项目，保留其 `app-id`、负责人和部门。使用 `start` 命令的 `--existing` 参数创建关联到已有应用的新构建记录，例如：
 
 ```bash
-python scripts/platform_workflow.py start --existing \
+python workflow/scripts/platform_workflow.py start --existing \
   --name "销售周报查询" --app-id sales-weekly-report \
   --owner hong.gildong --department 销售运营
 ```
