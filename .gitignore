@@ -1,0 +1,10 @@
+**/node_modules/
+**/dist/
+**/target/
+.vite/
+.idea/
+.vscode/
+.env
+*.log
+**/__pycache__/
+*.py[cod]

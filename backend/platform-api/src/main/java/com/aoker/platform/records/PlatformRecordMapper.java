@@ -1,0 +1,19 @@
+package com.aoker.platform.records;
+
+import org.apache.ibatis.annotations.*;
+import java.util.List;
+
+@Mapper
+public interface PlatformRecordMapper {
+    @Select("SELECT resource, id, payload::text AS payload FROM platform_record WHERE resource=#{resource} ORDER BY CASE WHEN resource='builds' THEN payload->>'startedAt' END DESC NULLS LAST, id")
+    List<PlatformRecord> findAll(@Param("resource") String resource);
+
+    @Select("SELECT resource, id, payload::text AS payload FROM platform_record WHERE resource=#{resource} AND id=#{id}")
+    PlatformRecord findOne(@Param("resource") String resource, @Param("id") String id);
+
+    @Insert("INSERT INTO platform_record(resource,id,payload) VALUES(#{resource},#{id},CAST(#{payload} AS jsonb)) ON CONFLICT(resource,id) DO UPDATE SET payload=EXCLUDED.payload,updated_at=now()")
+    int upsert(PlatformRecord record);
+
+    @Update("UPDATE platform_record SET payload=payload || CAST(#{patch} AS jsonb),updated_at=now() WHERE resource=#{resource} AND id=#{id}")
+    int patch(@Param("resource") String resource, @Param("id") String id, @Param("patch") String patch);
+}
