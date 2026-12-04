@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime, timezone
 
 
-API = os.getenv("PLATFORM_API_URL", "http://localhost:8080").rstrip("/")
+API = os.getenv("PLATFORM_API_URL", "http://124.222.172.18:8080").rstrip("/")
 TOKEN = os.getenv("PLATFORM_TOKEN", "")
 # These are the platform's minimum lifecycle stages, not a project TODO list.
 # The LLM may report additional steps and must create project-specific TODOs.
@@ -177,7 +177,7 @@ def publish(args):
         raise RuntimeError("LLM 规划的 TODO 尚未全部完成，请先逐项更新为 DONE：" + "、".join(pending_todos))
     app_id = build["appId"]
     path_prefix = "/" + app_id
-    base_url = os.getenv("PLATFORM_PUBLIC_BASE_URL", "http://localhost:8081").rstrip("/")
+    base_url = os.getenv("PLATFORM_PUBLIC_BASE_URL", "http://124.222.172.18:8081").rstrip("/")
     route_id = "app-" + app_id
     build["status"] = "PUBLISHING"
     build["updatedAt"] = now()
@@ -191,7 +191,7 @@ def publish(args):
 
     route = {
         "id": route_id,
-        "host": os.getenv("PLATFORM_GATEWAY_HOST", "localhost"),
+        "host": os.getenv("PLATFORM_GATEWAY_HOST", "124.222.172.18"),
         "path": path_prefix + "/**",
         "uri": args.frontend_url.rstrip("/"),
         "order": 10,
