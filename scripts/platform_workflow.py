@@ -14,15 +14,21 @@ from datetime import datetime, timezone
 
 API = os.getenv("PLATFORM_API_URL", "http://localhost:8080").rstrip("/")
 TOKEN = os.getenv("PLATFORM_TOKEN", "")
-REQUIRED_STEPS = {
-    "repository-create": "创建代码仓库",
-    "backend-build": "构建后端应用",
-    "frontend-build": "构建前端应用",
-    "checks": "运行自检与测试",
-    "gitee-push": "推送代码到 Gitee",
-    "backend-deploy": "部署后端应用",
-    "frontend-deploy": "部署前端应用",
-}
+# These are the platform's minimum lifecycle stages, not a project TODO list.
+# The LLM may report additional steps and must create project-specific TODOs.
+BASELINE_STAGES = [
+    {"id": "requirements", "title": "需求梳理与方案确认", "phase": "AI"},
+    {"id": "repository-create", "title": "创建代码仓库", "phase": "AI"},
+    {"id": "backend-build", "title": "构建后端应用", "phase": "AI"},
+    {"id": "frontend-build", "title": "构建前端应用", "phase": "AI"},
+    {"id": "checks", "title": "运行自检与测试", "phase": "AI"},
+    {"id": "gitee-push", "title": "推送代码到 Gitee", "phase": "AI"},
+    {"id": "backend-deploy", "title": "部署后端应用", "phase": "PIPELINE"},
+    {"id": "frontend-deploy", "title": "部署前端应用", "phase": "PIPELINE"},
+    {"id": "gateway-publish", "title": "发布网关路由", "phase": "PIPELINE"},
+]
+BASELINE_BY_ID = {stage["id"]: stage for stage in BASELINE_STAGES}
+PRE_PUBLISH_STAGES = [stage for stage in BASELINE_STAGES if stage["id"] != "gateway-publish"]
 
 
 def now():
@@ -94,41 +100,38 @@ def start(args):
         "owner": args.owner, "department": args.department,
         "status": "BUILDING", "source": "workflow/SKILL.md",
         "startedAt": now(), "updatedAt": now(), "commit": "", "message": "修改已发布应用" if existing else "初始构建",
-        "stages": list(REQUIRED_STEPS.values()) + ["发布网关路由"],
-        "progress": [], "logs": [],
-        "todos": [{"id": key, "title": title, "status": "OPEN", "createdAt": now()}
-                  for key, title in REQUIRED_STEPS.items()] + [
-                      {"id": "gateway-publish", "title": "创建并发布网关路由", "status": "OPEN", "createdAt": now()},
-                      {"id": "user-summary", "title": "回报仓库地址和访问地址", "status": "OPEN", "createdAt": now()},
-                  ],
+        "stages": [stage["title"] for stage in BASELINE_STAGES],
+        "progress": [{**stage, "status": "TODO", "logs": []} for stage in BASELINE_STAGES],
+        # TODO is intentionally empty: the LLM creates a project-specific plan.
+        "todos": [],
         "repositoryUrl": "", "frontendUrl": "", "backendUrl": "", "publicUrl": "",
     }
     add_log(build, f"开始为应用“{args.name}”创建初始构建记录")
     request("POST", "/api/platform/builds", build)
-    print(json.dumps({"appId": app_id, "buildId": build_id, "status": "BUILDING"}, ensure_ascii=False))
+    print(json.dumps({"appId": app_id, "buildId": build_id, "status": "BUILDING",
+                      "minimumStages": BASELINE_STAGES,
+                      "todos": [],
+                      "nextAction": "根据需求生成项目专属 TODO，并通过 todo 命令上报；这些最低阶段可扩展但不可省略"}, ensure_ascii=False))
 
 
 def update_step(args):
     build = get_build(args.build_id)
-    title = args.title or REQUIRED_STEPS.get(args.step_id, args.step_id)
     progress = build.setdefault("progress", [])
     step = next((item for item in progress if item.get("id") == args.step_id), None)
+    title = args.title or BASELINE_BY_ID.get(args.step_id, {}).get("title") or (step or {}).get("title", args.step_id)
     if step is None:
         step = {"id": args.step_id, "title": title, "status": "TODO", "logs": []}
         progress.append(step)
     step["title"] = title
-    step["phase"] = args.phase
+    step["phase"] = BASELINE_BY_ID.get(args.step_id, {}).get("phase", args.phase)
     step["status"] = args.status
     step.setdefault("startedAt", now())
     if args.status in ("SUCCESS", "FAILED", "SKIPPED"):
         step["completedAt"] = now()
-    if args.message:
-        event = {"time": now(), "level": "ERROR" if args.status == "FAILED" else "INFO", "message": args.message, "stepId": args.step_id, "phase": args.phase}
-        step.setdefault("logs", []).append(event)
-        add_log(build, f"{title}：{args.message}", event["level"])
-    todo = next((item for item in build.setdefault("todos", []) if item.get("id") == args.step_id), None)
-    if todo and args.status == "SUCCESS":
-        todo.update(status="DONE", completedAt=now())
+    event_message = args.message or f"阶段状态更新为 {args.status}"
+    event = {"time": now(), "level": "ERROR" if args.status == "FAILED" else "INFO", "message": event_message, "stepId": args.step_id, "phase": step["phase"]}
+    step.setdefault("logs", []).append(event)
+    add_log(build, f"{title}：{event_message}", event["level"])
     if args.status == "FAILED":
         build["status"] = "FAILED"
         build["failedStage"] = title
@@ -153,6 +156,7 @@ def add_note(args):
         item["updatedAt"] = now()
         if args.status == "DONE":
             item["completedAt"] = now()
+        add_log(build, f"TODO [{args.status}] {item['title']}", "ERROR" if args.status == "BLOCKED" else "INFO")
     else:
         add_log(build, args.message, args.level)
     build["updatedAt"] = now()
@@ -163,15 +167,25 @@ def add_note(args):
 def publish(args):
     build = get_build(args.build_id)
     progress = {item.get("id"): item for item in build.get("progress", [])}
-    missing = [title for key, title in REQUIRED_STEPS.items() if progress.get(key, {}).get("status") != "SUCCESS"]
+    missing = [stage["title"] for stage in PRE_PUBLISH_STAGES
+               if progress.get(stage["id"], {}).get("status") != "SUCCESS"]
     if missing:
         raise RuntimeError("以下步骤尚未成功，不能发布：" + "、".join(missing))
+    pending_todos = [item.get("title", item.get("id", "未命名任务"))
+                     for item in build.get("todos", []) if item.get("status") != "DONE"]
+    if pending_todos:
+        raise RuntimeError("LLM 规划的 TODO 尚未全部完成，请先逐项更新为 DONE：" + "、".join(pending_todos))
     app_id = build["appId"]
     path_prefix = "/" + app_id
     base_url = os.getenv("PLATFORM_PUBLIC_BASE_URL", "http://localhost:8081").rstrip("/")
     route_id = "app-" + app_id
     build["status"] = "PUBLISHING"
     build["updatedAt"] = now()
+    gateway_step = progress.get("gateway-publish") or {
+        "id": "gateway-publish", "phase": "PIPELINE", "title": "发布网关路由", "logs": []}
+    gateway_step.update(status="RUNNING", startedAt=gateway_step.get("startedAt", now()))
+    if not any(item.get("id") == "gateway-publish" for item in build.setdefault("progress", [])):
+        build["progress"].append(gateway_step)
     add_log(build, "开始发布项目并配置网关路由")
     save_build(build)
 
@@ -193,19 +207,15 @@ def publish(args):
     request("PUT", "/api/gateway/routes/" + urllib.parse.quote(route_id, safe=""), route)
     request("POST", "/api/gateway/routes/" + urllib.parse.quote(route_id, safe="") + "/publish")
     public_url = base_url + path_prefix + "/"
-    build.setdefault("progress", []).append({
-        "id": "gateway-publish", "phase": "PIPELINE", "title": "发布网关路由",
-        "status": "SUCCESS", "startedAt": now(), "completedAt": now(),
-        "logs": [{"time": now(), "level": "INFO", "message": f"{path_prefix}/** -> {args.frontend_url}，StripPrefix=1"}],
-    })
+    gateway_step.update(status="SUCCESS", startedAt=gateway_step.get("startedAt", now()), completedAt=now())
+    gateway_step.setdefault("logs", []).append({"time": now(), "level": "INFO", "message": f"{path_prefix}/** -> {args.frontend_url}，StripPrefix=1"})
+    if not any(item.get("id") == "gateway-publish" for item in build.setdefault("progress", [])):
+        build["progress"].append(gateway_step)
     build.update(status="PUBLISHED", repositoryUrl=args.gitee_url, frontendUrl=args.frontend_url,
                  backendUrl=args.backend_url, publicUrl=public_url, routeId=route_id,
                  routePath=path_prefix + "/**", commit=args.commit, branch=args.branch,
                  releasedAt=now(), updatedAt=now())
     add_log(build, f"网关路由 {path_prefix}/** 已发布，访问入口：{public_url}")
-    for item in build.setdefault("todos", []):
-        if item.get("id") in ("gateway-publish", "user-summary"):
-            item.update(status="DONE", completedAt=now())
     save_build(build)
     request("PATCH", "/api/platform/apps/" + urllib.parse.quote(app_id, safe=""), {
         "status": "PUBLISHED", "repositoryUrl": args.gitee_url,
