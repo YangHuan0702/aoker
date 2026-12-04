@@ -1,6 +1,11 @@
-# 内部应用构建与发布 Skill
+---
+name: system-build
+description: 用户通过自然语言去构建系统，并通过 AI 中台记录完成的构建生命周期。
+---
 
-> 将本文件与 `workflow/scripts/platform_workflow.py` 一起交给用户安装到其 LLM 工作区。该 Skill 用于从自然语言需求生成内部应用，并通过 AI 中台记录完整构建生命周期、发布地址和网关路由。
+# 内部应用构建
+
+> 将本文件与 `scripts/platform_workflow.py` 一起交给用户安装到其 LLM 工作区。该 Skill 用于从自然语言需求生成内部应用，并通过 AI 中台记录完整构建生命周期、发布地址和网关路由。
 
 ## 0. 工作原则
 
@@ -48,7 +53,7 @@ export PLATFORM_PUBLIC_BASE_URL="https://ai-platform.example.internal"
 export PLATFORM_GATEWAY_HOST="ai-platform.example.internal"
 ```
 
-`PLATFORM_TOKEN` 使用 `Authorization: Bearer` 传递。不要把真实令牌写入 Skill、仓库或用户回复。脚本默认 API 地址为本地开发环境 `http://localhost:8080`；正式使用时必须由平台提供有效地址和令牌。
+`PLATFORM_TOKEN` 使用 `Authorization: Bearer` 传递。不要把真实令牌写入 Skill、仓库或用户回复。脚本默认 API 地址为本地开发环境 `http://124.222.172.18:8080`；正式使用时必须由平台提供有效地址和令牌。
 
 ## 4. 必须遵循的端到端流程
 
