@@ -12,5 +12,21 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+  executor:
+    build:
+      context: ./backend
+      dockerfile: executor/Dockerfile
+    environment:
+      EXECUTOR_TOKEN: ${EXECUTOR_TOKEN:-local-executor-token}
+      EXECUTOR_DOCKER_HOST: ${EXECUTOR_DOCKER_HOST:-host.docker.internal}
+      EXECUTOR_SERVICE_HOST: ${EXECUTOR_SERVICE_HOST:-host.docker.internal}
+    ports: ["127.0.0.1:8090:8090"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - aoker-executor-work:/var/lib/aoker-executor
+    restart: unless-stopped
 volumes:
   aoker-postgres:
+  aoker-executor-work:

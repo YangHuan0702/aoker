@@ -8,6 +8,13 @@ spring:
     username: ${DATABASE_USER:aoker}
     password: ${DATABASE_PASSWORD:aoker}
     driver-class-name: org.postgresql.Driver
+platform:
+  executor:
+    url: ${EXECUTOR_URL:http://localhost:8090}
+    token: ${PLATFORM_TOKEN:${EXECUTOR_TOKEN:}}
+    callback-url: ${EXECUTOR_CALLBACK_URL:http://localhost:8080/api/executor/jobs}
+  gateway:
+    public-base-url: ${GATEWAY_PUBLIC_BASE_URL:http://localhost:8081}
 mybatis:
   configuration:
     map-underscore-to-camel-case: true

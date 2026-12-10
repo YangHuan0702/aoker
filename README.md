@@ -9,15 +9,15 @@ frontend/                 React + TypeScript 前端
 backend/                  Maven 后端聚合工程
   platform-api/            Spring Boot 控制面 API
   gateway/                 Spring Cloud Gateway 数据面
-docker-compose.yml         可选的本地 PostgreSQL
-workflow/SKILL.md          分发给 LLM 用户的应用构建 Skill
-workflow/scripts/          Skill 调用的中台生命周期上报脚本
+  executor/                Docker 构建与运行执行器
+docker-compose.yml         本地 PostgreSQL 与 Executor
+skills/build-system/       分发给 LLM 用户的应用构建 Skill
 AI 中台 · 控制台原型.html  原型参考
 ```
 
 ## 本地开发
 
-先安装 Node.js 20+、JDK 21 和 Maven 3.9+。本地 PostgreSQL 可用 Docker Compose 启动；若已有 PostgreSQL，直接设置 `DATABASE_URL`、`DATABASE_USER`、`DATABASE_PASSWORD` 指向该实例即可。仓库不依赖 Redis。
+先安装 Node.js 20+、JDK 21、Maven 3.9+ 和 Docker。用 `docker compose up -d postgres executor --build` 启动本地 PostgreSQL 与 Executor；若已有 PostgreSQL，直接设置 `DATABASE_URL`、`DATABASE_USER`、`DATABASE_PASSWORD` 指向该实例即可。仓库不依赖 Redis。
 
 前端终端：
 
@@ -30,12 +30,30 @@ npm run dev
 另开终端从 `backend/` 启动平台 API 和网关：
 
 ```bash
+export EXECUTOR_TOKEN=local-executor-token
+export PLATFORM_TOKEN=$EXECUTOR_TOKEN
+export EXECUTOR_CALLBACK_URL=http://host.docker.internal:8080/api/executor/jobs
+export EXECUTOR_SERVICE_HOST=172.17.0.1
 cd backend
 mvn -pl platform-api spring-boot:run
 mvn -pl gateway spring-boot:run
 ```
 
 前端地址为 `http://localhost:5173`，平台 API 为 `http://localhost:8080`，网关为 `http://localhost:8081`。Flyway 首次启动时会建立 PostgreSQL 表并导入示例路由。前端开发服务器将 `/api` 代理到平台 API。
+
+平台 API 默认连接 `http://localhost:8090` 的 Executor。Docker Compose 中 Executor 使用 Docker Socket 构建和启动容器，并将运行服务映射到宿主机端口。Executor Compose 服务已把 `host.docker.internal` 映射到宿主机；平台 API 本地开发时可用它配置回调地址。`EXECUTOR_SERVICE_HOST` 必须是网关能访问的宿主机地址：Linux 本地网关可用 Docker bridge 网关（常见为 `172.17.0.1`），Docker Desktop 或容器化网关可用 `host.docker.internal`。`EXECUTOR_TOKEN` 必须在 API 与 Executor 两侧一致；生产环境应通过 Secret 注入强随机值。`EXECUTOR_DOCKER_HOST` 用于 Executor 内部健康检查，`EXECUTOR_SERVICE_HOST` 用于网关访问容器。
+
+部署请求示例：
+
+```bash
+curl -X POST http://localhost:8080/api/executor/jobs \
+  -H "Authorization: Bearer $EXECUTOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"appId":"demo-app","repositoryUrl":"https://gitee.com/team/demo-app.git","branch":"main","containerPort":8080,"healthPath":"/healthz","gatewayHost":"demo.apps.local","gatewayPath":"/demo"}'
+```
+
+接口返回 `buildId` 后，构建详情每 5 秒刷新一次 Executor 回传的拉取、构建、启动和健康检查日志；健康检查通过后平台自动创建并发布网关路由。Executor 当前运行单容器 Dockerfile 应用，不含镜像仓库、滚动发布或多容器编排。
+
+Executor 挂载 Docker Socket，权限等同宿主机 Docker 管理权限；这个 MVP 应只部署在受信任的内网，并限制平台令牌和 Executor 端口的访问。运行容器有 CPU、内存、进程数和 Linux capability 限制，但构建阶段仍会执行仓库 Dockerfile 中的命令。
 
 ## 网关设计
 
@@ -45,10 +63,10 @@ Spring Cloud Gateway 适合原型要求的 Host/Path 路由和 Actuator 管理�
 
 ## 将构建 Skill 分发给用户
 
-将 `workflow/` 目录整体提供给用户的 LLM，其中包含 `SKILL.md` 和 `scripts/platform_workflow.py`。脚本使用标准库 Python，通过 `PLATFORM_API_URL`、`PLATFORM_TOKEN`、`PLATFORM_PUBLIC_BASE_URL` 和 `PLATFORM_GATEWAY_HOST` 配置中台接入；支持创建应用/构建记录、上报步骤与日志、管理 TODO、发布 Gitee/前后端地址及项目路径网关路由。生产令牌应由平台安全地签发和保管。
+将 `skills/build-system/` 目录提供给用户的 LLM。配置 `PLATFORM_API_URL`、`PLATFORM_TOKEN`、`PLATFORM_PUBLIC_BASE_URL` 和 `PLATFORM_GATEWAY_HOST` 后，AI 可调用 Executor job 接口部署 Gitee 项目；Executor 的日志与状态自动写入构建记录。生产令牌应由平台安全地签发和保管。
 
 构建详情页按新控制台原型展示 LLM/Skill 阶段、平台部署阶段、TODO、可筛选日志和最终交付地址。
 
 ## 当前原型映射
 
-目前概览、应用、构建、审批、治理、用户权限、Skill/MCP 的演示记录均由 `/api/platform/{resource}` API 持久化至 PostgreSQL 的 JSONB 记录表；网关路由使用独立的强类型表。登录身份仍为演示管理员，尚未接入企业 OIDC SSO；构建目前是演示记录，不会实际调用 CI、镜像仓库或 Kubernetes。
+目前概览、应用、构建、审批、治理、用户权限、Skill/MCP 记录均由 `/api/platform/{resource}` API 持久化至 PostgreSQL 的 JSONB 记录表；网关路由使用独立的强类型表。`POST /api/executor/jobs` 委托 Docker Executor 拉取 HTTPS Gitee 仓库、构建镜像、运行容器并回传日志；服务健康后由平台发布网关路由。此 MVP 直接调用 Docker daemon，不包含镜像仓库、滚动发布或 Kubernetes。

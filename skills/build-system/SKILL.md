@@ -108,6 +108,29 @@ python workflow/scripts/platform_workflow.py todo --build-id "$BUILD_ID" --todo-
 
 ### 阶段 C：部署与平台流水线
 
+当前 Docker MVP 可由 AI 在 Gitee 推送完成后调用平台 Executor 接口部署单个 Dockerfile 应用。该接口会创建构建记录，Executor 异步回传克隆、镜像构建、启动和健康检查日志；健康检查通过后平台自动发布网关路由。Executor MVP 目前面向单容器服务，容器须监听一个端口，默认 `8080`，并提供 `GET /healthz`（可通过 `healthPath` 指定其他健康检查路径）。
+
+```bash
+curl -fsS -X POST "$PLATFORM_API_URL/api/executor/jobs" \
+  -H "Authorization: Bearer $PLATFORM_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "appId":"sales-weekly-report",
+    "appName":"销售周报查询",
+    "repositoryUrl":"https://gitee.com/company/sales-weekly-report.git",
+    "branch":"main",
+    "projectPath":".",
+    "dockerfile":"Dockerfile",
+    "containerPort":8080,
+    "healthPath":"/healthz",
+    "gatewayHost":"sales-weekly-report.apps.example.internal",
+    "gatewayPath":"/sales-weekly-report",
+    "owner":"hong.gildong"
+  }'
+```
+
+保存响应中的 `buildId`，在构建详情页查看 Executor 持续回传的日志和最终网关访问地址。需要私有 Gitee 仓库时，应先为 Executor 配置只读仓库凭据；不能把令牌放在请求体、仓库 URL 或日志中。Executor 接口目前不替代前文 Python Skill 的 LLM 阶段上报；它负责 Docker 部署及网关阶段。
+
 后端和前端须分别部署，成功后各自调用对应步骤。以下是平台要求始终存在的发布最低阶段；流水线阶段使用 `--phase PIPELINE`，与 LLM 阶段分开展示。配置校验、安全扫描、镜像构建等可作为额外平台阶段上报：
 
 | 阶段 ID | 标题 |
