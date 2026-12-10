@@ -52,14 +52,16 @@ public class ExecutorJobController {
         if (!request.appId().matches("[A-Za-z0-9][A-Za-z0-9._-]{0,79}")) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid appId");
         if (request.gatewayHost() != null && !request.gatewayHost().matches("[A-Za-z0-9.-]{1,253}")) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid gatewayHost");
         if (request.effectiveGatewayPath().contains("..") || !request.effectiveGatewayPath().startsWith("/")) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "gatewayPath must start with / and cannot contain ..");
+        if (request.routeId() != null && !request.routeId().matches("[A-Za-z0-9][A-Za-z0-9._-]{0,119}")) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid routeId");
         if (request.buildId() != null && !request.buildId().isBlank() && !request.buildId().matches("[A-Za-z0-9][A-Za-z0-9._-]{0,79}")) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid buildId");
         if (request.branch() != null && !request.branch().matches("[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid branch");
         if (request.commit() != null && !request.commit().matches("[A-Fa-f0-9]{7,64}")) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "commit must be a Git SHA");
         String buildId = request.buildId() == null || request.buildId().isBlank()
                 ? "build-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12)
                 : request.buildId();
-        if (records.findOne("builds", buildId) != null) throw new ResponseStatusException(HttpStatus.CONFLICT, "buildId already exists");
         ObjectNode build = initialBuild(buildId, request);
+        PlatformRecord existing = records.findOne("builds", buildId);
+        if (existing != null) build = mergeDeployment(object(existing.payload()), build);
         records.upsert(new PlatformRecord("builds", buildId, build.toString()));
         try {
             executor.submit(new ExecutorSubmission(buildId, request.appId(), request.appName(), request.repositoryUrl(),
@@ -139,14 +141,23 @@ public class ExecutorJobController {
             findOrCreateStep(build, "gateway-publish", "发布网关路由", "PIPELINE").put("status", "FAILED");
             return;
         }
-        String routeId = "app-" + appId;
+        String routeId = build.path("routeId").asText("app-" + appId);
         String normalizedPath = path.equals("/") ? "/**" : (path.endsWith("/") ? path.substring(0, path.length() - 1) : path) + "/**";
+        int stripPrefix = path.equals("/") ? 0 : (int) java.util.Arrays.stream(path.split("/"))
+                .filter(segment -> !segment.isBlank()).count();
         GatewayRoute route = new GatewayRoute(routeId, host, normalizedPath, uri,
-                0, true, true, 100, 2, true, "DRAFT", build.path("owner").asText("executor"), 0);
-        routes.save(route);
-        if (routes.publishOne(routeId) == 0) throw new IllegalStateException("gateway route could not be published");
+                0, true, true, 100, 2, true, "DRAFT", build.path("owner").asText("executor"), stripPrefix);
+        if (routes.publishDeployment(route) == 0) throw new IllegalStateException("gateway route could not be published");
         build.put("routeId", routeId).put("routePath", route.path()).put("publicUrl", publicBaseUrl + path);
         build.put("status", "PUBLISHED");
+        if ("production".equals(build.path("deploymentName").asText("production"))) {
+            ObjectNode appPatch = json.createObjectNode().put("status", "PUBLISHED")
+                    .put("publicUrl", publicBaseUrl + path).put("routeId", routeId)
+                    .put("repositoryUrl", build.path("repositoryUrl").asText())
+                    .put("branch", build.path("branch").asText()).put("commit", build.path("commit").asText())
+                    .put("version", build.path("version").asInt(1));
+            records.patch("apps", appId, appPatch.toString());
+        }
         ObjectNode step = findOrCreateStep(build, "gateway-publish", "发布网关路由", "PIPELINE");
         step.put("status", "SUCCESS").put("completedAt", Instant.now().toString());
         build.withArray("logs").addObject().put("time", Instant.now().toString()).put("level", "INFO")
@@ -157,16 +168,43 @@ public class ExecutorJobController {
         ObjectNode b = json.createObjectNode().put("id", id).put("appId", request.appId())
                 .put("appName", request.appName() == null ? request.appId() : request.appName())
                 .put("repositoryUrl", request.repositoryUrl()).put("branch", request.effectiveBranch())
+                .put("deploymentName", request.deploymentName() == null || request.deploymentName().isBlank() ? "production" : request.deploymentName())
                 .put("owner", request.effectiveOwner()).put("status", "BUILDING")
+                .put("commit", request.commit() == null ? "" : request.commit())
                 .put("startedAt", Instant.now().toString()).put("updatedAt", Instant.now().toString())
+                .put("executorSubmittedAt", Instant.now().toString())
                 .put("gatewayHost", request.gatewayHost() == null ? request.appId() + ".apps.local" : request.gatewayHost())
-                .put("gatewayPath", request.effectiveGatewayPath());
+                .put("gatewayPath", request.effectiveGatewayPath())
+                .put("routeId", request.routeId() == null || request.routeId().isBlank() ? "app-" + request.appId() : request.routeId());
         ArrayNode progress = b.putArray("progress");
         progress.add(step("backend-deploy", "部署应用", "PIPELINE", "RUNNING"));
         progress.add(step("gateway-publish", "发布网关路由", "PIPELINE", "TODO"));
         b.putArray("logs").addObject().put("time", Instant.now().toString()).put("level", "INFO")
                 .put("stepId", "backend-deploy").put("message", "已提交 Docker Executor，等待执行");
         return b;
+    }
+
+    private ObjectNode mergeDeployment(ObjectNode existing, ObjectNode submitted) {
+        if (!existing.path("appId").asText().equals(submitted.path("appId").asText()))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "buildId belongs to another app");
+        if (!"BUILDING".equals(existing.path("status").asText()) || existing.has("executorSubmittedAt"))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "build must be BUILDING and not yet submitted to Executor");
+        for (String key : new String[]{"appName", "repositoryUrl", "branch", "commit", "deploymentName", "owner", "gatewayHost", "gatewayPath", "routeId"})
+            existing.set(key, submitted.get(key));
+        existing.put("executorSubmittedAt", Instant.now().toString()).put("updatedAt", Instant.now().toString());
+        ArrayNode progress = existing.withArray("progress");
+        for (JsonNode incoming : submitted.withArray("progress")) {
+            String id = incoming.path("id").asText();
+            boolean found = false;
+            for (JsonNode current : progress) if (id.equals(current.path("id").asText())) {
+                found = true;
+                if ("backend-deploy".equals(id)) ((ObjectNode) current).put("status", "RUNNING");
+            }
+            if (!found) progress.add(incoming.deepCopy());
+        }
+        existing.withArray("logs").addObject().put("time", Instant.now().toString()).put("level", "INFO")
+                .put("stepId", "backend-deploy").put("message", "Executor 部署已提交：" + submitted.path("branch").asText() + " @ " + submitted.path("commit").asText());
+        return existing;
     }
 
     private ObjectNode step(String id, String title, String phase, String status) {

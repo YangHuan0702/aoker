@@ -63,7 +63,7 @@ Spring Cloud Gateway 适合原型要求的 Host/Path 路由和 Actuator 管理�
 
 ## 将构建 Skill 分发给用户
 
-将 `skills/build-system/` 目录提供给用户的 LLM。配置 `PLATFORM_API_URL`、`PLATFORM_TOKEN`、`PLATFORM_PUBLIC_BASE_URL` 和 `PLATFORM_GATEWAY_HOST` 后，AI 可调用 Executor job 接口部署 Gitee 项目；Executor 的日志与状态自动写入构建记录。生产令牌应由平台安全地签发和保管。
+将 `skills/build-system/` 目录提供给用户的 LLM。Skill 支持新建应用和已有应用维护：每次维护独立创建构建记录，按分支/commit 测试、推送并部署；`deploy`/`wait` 工具把 Docker Executor 的逐行构建与健康检查日志写回同一构建记录。`main` 默认切生产路由，其他分支使用独立预览路由；新容器健康后才切换路由，旧容器保留以支持重新部署旧 commit 回滚。配置 `PLATFORM_API_URL`、`PLATFORM_TOKEN`、`PLATFORM_PUBLIC_BASE_URL` 和 `PLATFORM_GATEWAY_HOST` 后即可接入。生产令牌应由平台安全地签发和保管。
 
 构建详情页按新控制台原型展示 LLM/Skill 阶段、平台部署阶段、TODO、可筛选日志和最终交付地址。
 

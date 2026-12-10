@@ -121,7 +121,12 @@ public class DockerExecutionService {
         int exit = process.exitValue();
         if (exit != 0 && !allowFailure) throw new IllegalStateException("命令退出码 " + exit + "：" + String.join(" ", command.subList(0, Math.min(command.size(), 4))));
     }
-    private String currentStep(List<String> command) { return command.contains("build") ? "docker-build" : command.contains("clone") || command.contains("fetch") || command.contains("checkout") ? "source-clone" : "docker-deploy"; }
+    private String currentStep(List<String> command) {
+        if (command.contains("build")) return "docker-build";
+        if (command.contains("fetch") || command.contains("checkout")) return "source-checkout";
+        if (command.contains("clone")) return "source-clone";
+        return "docker-deploy";
+    }
     private void awaitHealthy(ExecutionRequest request, int port) throws Exception {
         String path = defaulted(request.healthPath(), "/healthz");
         if (!path.startsWith("/") || path.startsWith("//")) throw new IllegalArgumentException("healthPath must be an absolute path");

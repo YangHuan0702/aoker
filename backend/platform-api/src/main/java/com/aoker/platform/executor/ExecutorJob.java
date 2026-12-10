@@ -12,6 +12,7 @@ public record ExecutorJob(
         @NotBlank String repositoryUrl,
         String branch,
         String commit,
+        String deploymentName,
         String projectPath,
         String dockerfile,
         String imageName,
@@ -20,6 +21,7 @@ public record ExecutorJob(
         String healthPath,
         String gatewayHost,
         String gatewayPath,
+        String routeId,
         String owner,
         Map<String, String> environment) {
 
