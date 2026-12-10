@@ -6,4 +6,4 @@ public record ExecutorStatus(
         String containerName,
         String serviceUri,
         String error,
-        String hostPort) { }
+        String hostPort, String resolvedCommit) { }

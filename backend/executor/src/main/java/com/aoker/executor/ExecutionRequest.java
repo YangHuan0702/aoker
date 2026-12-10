@@ -9,7 +9,7 @@ public record ExecutionRequest(
         String appName,
         @NotBlank String repositoryUrl,
         String branch,
-        String commit,
+        @NotBlank String commit,
         String projectPath,
         String dockerfile,
         String imageName,

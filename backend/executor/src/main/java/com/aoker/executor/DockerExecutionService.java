@@ -2,11 +2,9 @@ package com.aoker.executor;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestClient;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
-import java.net.ServerSocket;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -25,22 +23,21 @@ import java.util.stream.Stream;
 public class DockerExecutionService {
     private static final Pattern APP_ID = Pattern.compile("[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}");
     private static final Pattern ENV_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,127}");
-    private final RestClient http = RestClient.create();
+    private final CallbackReporter reporter;
     private final String dockerHost;
     private final String serviceHost;
     private final String dataDir;
-    private final String callbackToken;
     private final int defaultPort;
 
     public DockerExecutionService(@Value("${executor.docker-host:host.docker.internal}") String dockerHost,
                                   @Value("${executor.service-host:host.docker.internal}") String serviceHost,
                                   @Value("${executor.data-dir:/var/lib/aoker-executor}") String dataDir,
-                                  @Value("${executor.callback-token:}") String callbackToken,
+                                  CallbackReporter reporter,
                                   @Value("${executor.default-container-port:8080}") int defaultPort) {
         this.dockerHost = dockerHost;
         this.serviceHost = serviceHost;
         this.dataDir = dataDir;
-        this.callbackToken = callbackToken;
+        this.reporter = reporter;
         this.defaultPort = defaultPort;
     }
 
@@ -48,13 +45,13 @@ public class DockerExecutionService {
         String step = "source-clone";
         String image = "";
         String name = "";
+        String resolvedCommit = null;
         int hostPort = request.hostPort() == null ? 0 : request.hostPort();
         Path work = null;
         try {
             validate(request);
             image = safeImage(request);
-            name = "aoker-" + safeId(request.appId()) + "-" + safeId(request.buildId()).substring(0, Math.min(24, safeId(request.buildId()).length()));
-            if (hostPort == 0) hostPort = allocatePort();
+            name = "aoker-" + safeId(request.appId()) + "-" + safeId(request.buildId());
             Files.createDirectories(Path.of(dataDir));
             work = Files.createTempDirectory(Path.of(dataDir), "build-");
             emit(request, step, "INFO", "克隆仓库 " + request.repositoryUrl() + "，分支 " + defaulted(request.branch(), "main"));
@@ -65,9 +62,12 @@ public class DockerExecutionService {
                 run(request, work, List.of("git", "-C", repo.toString(), "fetch", "--depth", "1", "origin", request.commit()), null);
                 run(request, work, List.of("git", "-C", repo.toString(), "checkout", "--detach", "FETCH_HEAD"), null);
             }
-            Path context = repo.resolve(defaulted(request.projectPath(), ".")).normalize();
+            resolvedCommit = run(request, work, List.of("git", "-C", repo.toString(), "rev-parse", "HEAD"), null).trim();
+            if (request.commit() != null && !resolvedCommit.startsWith(request.commit().toLowerCase(java.util.Locale.ROOT))) throw new IllegalStateException("Checked out commit does not match requested SHA");
+            emit(request, "source-checkout", "INFO", "已固定版本：" + resolvedCommit + "；分支 " + defaulted(request.branch(), "main"));
+            Path context = repo.resolve(defaulted(request.projectPath(), ".")).toRealPath();
             if (!context.startsWith(repo) || !Files.isDirectory(context)) throw new IllegalArgumentException("projectPath must point to a directory inside the repository");
-            Path dockerfile = context.resolve(defaulted(request.dockerfile(), "Dockerfile")).normalize();
+            Path dockerfile = context.resolve(defaulted(request.dockerfile(), "Dockerfile")).toRealPath();
             if (!dockerfile.startsWith(context) || !Files.isRegularFile(dockerfile)) throw new IllegalArgumentException("Dockerfile must be inside projectPath");
             step = "docker-build";
             emit(request, step, "INFO", "开始构建镜像 " + image);
@@ -78,39 +78,48 @@ public class DockerExecutionService {
             run(request, work, List.of("docker", "rm", "--force", name), null, true);
             List<String> deploy = new ArrayList<>(List.of("docker", "run", "--detach", "--name", name, "--restart", "unless-stopped",
                     "--memory", "512m", "--cpus", "1", "--pids-limit", "256", "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
-                    "--publish", "0.0.0.0:" + hostPort + ":" + effectivePort(request), "--label", "aoker.build=" + safeId(request.buildId())));
+                    "--publish", "0.0.0.0:" + (hostPort == 0 ? "" : hostPort) + ":" + effectivePort(request), "--label", "aoker.build=" + safeId(request.buildId())));
             if (request.environment() != null) for (Map.Entry<String, String> env : request.environment().entrySet()) {
                 if (!ENV_NAME.matcher(env.getKey()).matches()) throw new IllegalArgumentException("Invalid environment variable name: " + env.getKey());
                 deploy.add("--env"); deploy.add(env.getKey() + "=" + env.getValue());
             }
             deploy.add(image);
             run(request, work, deploy, null);
+            String binding = run(request, work, List.of("docker", "port", name, effectivePort(request) + "/tcp"), null).trim();
+            hostPort = Integer.parseInt(binding.substring(binding.lastIndexOf(':') + 1));
             step = "docker-healthcheck";
             awaitHealthy(request, hostPort);
             String uri = "http://" + serviceHost + ":" + hostPort;
+            run(request, work, List.of("docker", "logs", "--tail", "200", name), null, true);
             emit(request, "docker-healthcheck", "SUCCESS", "容器健康检查通过，服务地址 " + uri);
-            sendStatus(request, new ExecutionStatus("SUCCESS", image, name, uri, null, Integer.toString(hostPort)));
+            sendStatus(request, new ExecutionStatus("SUCCESS", image, name, uri, null, Integer.toString(hostPort), resolvedCommit));
         } catch (Exception e) {
             if (!name.isBlank()) {
+                try { if (work != null) run(request, work, List.of("docker", "logs", "--tail", "200", name), null, true); }
+                catch (Exception ignored) { }
                 try { new ProcessBuilder("docker", "rm", "--force", name).start().waitFor(); }
                 catch (Exception ignored) { }
             }
-            emitQuietly(request, step, "ERROR", "执行失败：" + e.getMessage());
-            sendStatus(request, new ExecutionStatus("FAILED", image, name, null, e.getMessage(), Integer.toString(hostPort)));
+            emitQuietly(request, step, "ERROR", "执行失败：" + redact(request, e.getMessage()));
+            sendStatus(request, new ExecutionStatus("FAILED", image, name, null, redact(request, e.getMessage()), Integer.toString(hostPort), resolvedCommit));
         } finally {
             if (work != null) deleteTree(work);
         }
     }
 
-    private void run(ExecutionRequest request, Path directory, List<String> command, Map<String, String> environment) throws Exception { run(request, directory, command, environment, false); }
-    private void run(ExecutionRequest request, Path directory, List<String> command, Map<String, String> environment, boolean allowFailure) throws Exception {
+    private String run(ExecutionRequest request, Path directory, List<String> command, Map<String, String> environment) throws Exception { return run(request, directory, command, environment, false); }
+    private String run(ExecutionRequest request, Path directory, List<String> command, Map<String, String> environment, boolean allowFailure) throws Exception {
+        long start = System.nanoTime();
+        String step = currentStep(command);
+        emit(request, step, "INFO", "开始执行 " + command.getFirst() + " " + (command.contains("-C") ? "Git 操作" : command.get(1)), "RUNNING", null, null);
         ProcessBuilder builder = new ProcessBuilder(command).directory(directory.toFile()).redirectErrorStream(true);
         if (environment != null) builder.environment().putAll(environment);
         Process process = builder.start();
+        var lastLine = new java.util.concurrent.atomic.AtomicReference<>("");
         CompletableFuture<Void> output = CompletableFuture.runAsync(() -> {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
-                while ((line = reader.readLine()) != null) emit(request, currentStep(command), "INFO", line);
+                while ((line = reader.readLine()) != null) { lastLine.set(line); emit(request, step, "INFO", line); }
             } catch (Exception e) { throw new java.util.concurrent.CompletionException(e); }
         });
         if (!process.waitFor(30, TimeUnit.MINUTES)) {
@@ -119,12 +128,16 @@ public class DockerExecutionService {
         }
         output.get();
         int exit = process.exitValue();
+        emit(request, step, exit == 0 || allowFailure ? "INFO" : "ERROR", "命令完成，退出码 " + exit,
+                exit == 0 || allowFailure ? "SUCCESS" : "FAILED", exit, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
         if (exit != 0 && !allowFailure) throw new IllegalStateException("命令退出码 " + exit + "：" + String.join(" ", command.subList(0, Math.min(command.size(), 4))));
+        return lastLine.get();
     }
     private String currentStep(List<String> command) {
         if (command.contains("build")) return "docker-build";
-        if (command.contains("fetch") || command.contains("checkout")) return "source-checkout";
+        if (command.contains("fetch") || command.contains("checkout") || command.contains("rev-parse")) return "source-checkout";
         if (command.contains("clone")) return "source-clone";
+        if (command.contains("logs")) return "container-logs";
         return "docker-deploy";
     }
     private void awaitHealthy(ExecutionRequest request, int port) throws Exception {
@@ -145,23 +158,35 @@ public class DockerExecutionService {
         throw new IllegalStateException("健康检查超时：" + url);
     }
     private void emit(ExecutionRequest request, String step, String level, String message) {
-        try { var spec = http.post().uri(request.callbackUrl() + "/" + request.buildId() + "/events").body(new ExecutionEvent(step, level, message, Instant.now().toString())); callback(spec).retrieve().toBodilessEntity(); }
-        catch (Exception ignored) { }
+        emit(request, step, "SUCCESS".equals(level) ? "INFO" : level, message,
+                "SUCCESS".equals(level) ? "SUCCESS" : "ERROR".equals(level) ? "FAILED" : null, null, null);
     }
-    private void emitQuietly(ExecutionRequest request, String step, String level, String message) { emit(request, step, level, message); }
+    private void emit(ExecutionRequest request, String step, String level, String message, String stageStatus, Integer exitCode, Long durationMs) {
+        message = redact(request, message);
+        reporter.report(request.callbackUrl() + "/" + request.buildId() + "/events", new ExecutionEvent(step, level, message,
+                Instant.now().toString(), java.util.UUID.randomUUID().toString(), stageStatus, exitCode, durationMs));
+    }
+    private String redact(ExecutionRequest request, String message) {
+        if (message == null) return "Unknown execution error";
+        if (request.environment() != null) for (String value : request.environment().values())
+            if (value != null && !value.isEmpty()) message = message.replace(value, "[REDACTED]");
+        return message;
+    }
+    private void emitQuietly(ExecutionRequest request, String step, String level, String message) {
+        try { emit(request, step, level, message); } catch (Exception e) { System.err.println("Failed to persist execution error: " + e.getClass().getSimpleName()); }
+    }
     private void sendStatus(ExecutionRequest request, ExecutionStatus status) {
-        try { var spec = http.post().uri(request.callbackUrl() + "/" + request.buildId() + "/status").body(status); callback(spec).retrieve().toBodilessEntity(); }
-        catch (Exception ignored) { }
+        reporter.report(request.callbackUrl() + "/" + request.buildId() + "/status", status);
     }
-    private RestClient.RequestBodySpec callback(RestClient.RequestBodySpec spec) { if (!callbackToken.isBlank()) spec.header("Authorization", "Bearer " + callbackToken); return spec; }
-    private int allocatePort() { try (ServerSocket socket = new ServerSocket(0)) { return socket.getLocalPort(); } catch (Exception e) { throw new IllegalStateException("Could not allocate host port", e); } }
     private int effectivePort(ExecutionRequest r) { return r.containerPort() == null ? defaultPort : r.containerPort(); }
     private String safeImage(ExecutionRequest r) { String tag = defaulted(r.imageName(), "aoker/" + safeId(r.appId()) + ":" + safeId(r.buildId())); if (!tag.matches("[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,180}")) throw new IllegalArgumentException("Invalid imageName"); return tag; }
     private String safeId(String id) { if (id == null || !APP_ID.matcher(id).matches()) throw new IllegalArgumentException("Invalid appId/buildId"); return id; }
     private String defaulted(String s, String fallback) { return s == null || s.isBlank() ? fallback : s; }
     private void validate(ExecutionRequest r) {
         safeId(r.appId()); safeId(r.buildId());
-        if (r.repositoryUrl() == null || !r.repositoryUrl().matches("https://(www\\.)?gitee\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\\.git)?(?:/.*)?")) throw new IllegalArgumentException("Only HTTPS Gitee repositories are allowed");
+        if (r.branch() != null && !r.branch().matches("[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")) throw new IllegalArgumentException("Invalid branch");
+        if (r.commit() == null || !r.commit().matches("(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})")) throw new IllegalArgumentException("Invalid commit SHA");
+        if (r.repositoryUrl() == null || !r.repositoryUrl().matches("https://(www\\.)?gitee\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\\.git)?/?")) throw new IllegalArgumentException("Only HTTPS Gitee repositories are allowed");
         if (effectivePort(r) < 1 || effectivePort(r) > 65535) throw new IllegalArgumentException("Invalid containerPort");
         if (r.hostPort() != null && (r.hostPort() < 1024 || r.hostPort() > 65535)) throw new IllegalArgumentException("hostPort must be between 1024 and 65535");
         if (r.healthPath() != null && (!r.healthPath().startsWith("/") || r.healthPath().startsWith("//"))) throw new IllegalArgumentException("Invalid healthPath");

@@ -58,7 +58,7 @@ python scripts/platform_workflow.py start \
   --branch main
 ```
 
-维护已有应用时，使用相同 `appId`、负责人、部门和仓库，带 `--existing`。脚本会校验现有应用并递增版本号；不要用新 `appId` 伪装维护，也不要复用旧 `buildId`：
+维护已有应用时，使用相同 `appId`、负责人、部门和仓库，带 `--existing`。脚本会校验现有应用并分配新的构建序号；只有生产发布成功才更新应用的线上版本；不要用新 `appId` 伪装维护，也不要复用旧 `buildId`：
 
 ```bash
 python scripts/platform_workflow.py start --existing \
@@ -72,9 +72,9 @@ python scripts/platform_workflow.py start --existing \
 
 ## 记录计划、实现和验证
 
-阅读相关代码、配置和测试，明确本次修改的影响范围。为实际工作建立稳定 ID 的 TODO，例如影响分析、实现、回归测试、迁移/兼容验证、部署验证和回滚检查。任务状态独立于阶段状态：开始时 `IN_PROGRESS`，完成后 `DONE`，受阻时 `BLOCKED` 并记录原因。
+阅读相关代码、配置和测试，明确本次修改的影响范围。为实际工作建立稳定 ID 的 TODO，例如影响分析、实现、回归测试、迁移/兼容验证和回滚准备。TODO 用于部署前开发与验证；发布后的真实入口验收通过 `log` 追加记录。任务状态独立于阶段状态：开始时 `IN_PROGRESS`，完成后 `DONE`，受阻时 `BLOCKED` 并记录原因。
 
-阶段开始/结束都用 `step` 上报；每个关键决策、测试命令及结果、代码提交和部署结果用 `log` 上报。传入 `--step-id`，让日志可以在构建详情中按阶段筛选。示例：
+新建应用使用 `repository-create` 阶段，维护使用 `repository-inspect` 检查已有代码及影响范围；其余阶段按 `start` 返回的列表上报。单容器项目不要求独立的前端部署阶段。没有对应组件或本次无需改动的 `backend-build` / `frontend-build` 可用 `SKIPPED` 并说明原因，`checks` 和 `gitee-push` 必须成功。阶段开始/结束都用 `step` 上报；每个关键决策、测试命令及结果、代码提交和部署结果用 `log` 上报。传入 `--step-id`，让日志可以在构建详情中按阶段筛选。示例：
 
 ```bash
 python scripts/platform_workflow.py step --build-id "$BUILD_ID" --step-id requirements --status RUNNING --message "分析导出功能和现有分页接口影响"
@@ -89,7 +89,7 @@ python scripts/platform_workflow.py todo --build-id "$BUILD_ID" --todo-id export
 
 ## 部署与分支通道
 
-在测试和 Gitee 推送成功后，用 `deploy` 部署同一个 `buildId`。脚本会把已创建的构建记录与 Executor 任务关联，避免生成另一条脱节的部署记录。
+在测试和 Gitee 推送成功后，用 `deploy` 部署同一个 `buildId`。脚本先校验 AI 阶段和 TODO 全部完成、最终 commit 是完整 SHA，再把当前构建关联到 Executor 任务。开始时传入的 `--commit` 只记为 `baseCommit`，不能代替部署时的最终 SHA。
 
 ```bash
 python scripts/platform_workflow.py deploy --build-id "$BUILD_ID" \
@@ -100,26 +100,28 @@ python scripts/platform_workflow.py wait --build-id "$BUILD_ID" --timeout-second
 通道规则：
 
 - `main` 默认使用 `production`，路由 ID 为 `app-<appId>`，路径为 `/<appId>`。
-- 其他分支默认以分支名作为独立通道，例如 `feature/export-csv` 会生成独立路由和 `/preview/<appId>/feature-export-csv-<hash>` 预览路径；短 hash 用于避免不同分支清理后重名。同一分支后续部署会更新自己的预览路由，不影响生产路由，也不会覆盖应用的生产版本信息。
+- 其他分支默认以分支名作为独立通道（分支名恰为 `production` 时使用 `branch-production`），例如 `feature/export-csv` 会生成独立路由和 `/preview/<appId>/feature-export-csv-<hash>` 预览路径；短 hash 用于避免不同分支清理后重名。同一分支后续部署会更新自己的预览路由，不影响生产路由，也不会覆盖应用的生产版本信息。
 - 若要把非 `main` 分支发布到生产，必须得到用户明确要求，再显式传 `--deployment-name production`。不要把功能分支默认切到正式入口。
 - `PLATFORM_GATEWAY_HOST` 必须指向可访问的网关 Host。需要自定义域名、路径或路由 ID 时，通过 `--gateway-host`、`--gateway-path`、`--route-id` 指定，并确认它们符合团队路由规则。
 
-Executor 会依次克隆指定分支、检出 SHA、构建镜像、启动新容器、检查健康端点；只有健康检查通过后，平台才更新对应路由。每条命令输出和健康检查等待结果会带时间、日志级别和阶段 ID 写入该 `buildId`。等待完成后核对构建记录中的 `branch`、`commit`、`deploymentName`、`routeId`、状态和 `publicUrl`。
+Executor 会依次克隆指定分支、检出 SHA、构建镜像、启动新容器、检查健康端点；只有健康检查通过后，平台才更新对应路由。命令输出、退出码、耗时、健康检查等待结果和最后 200 行容器启动日志，都会带时间、日志级别和阶段 ID 写入同一 `buildId`。回调先保存在 Executor 数据卷的 `outbox/`，失败后每 5 秒重试；事件 ID 去重，状态回调幂等，避免网络重试重复发布。同一通道有运行中的部署时，新提交返回冲突；其他通道可独立部署。等待完成后核对构建记录中的 `branch`、`commit`、`deploymentName`、`routeId`、状态和 `publicUrl`。
 
 ## 已有应用的安全替换与回滚
 
-维护发布遵循“先新后旧”的切换顺序：
+当前单容器 Docker 实现采用蓝绿式替换：新容器就绪后切网关，旧容器保留。它不包含多副本分批滚动、连接排空或自动回收；不要承诺所有请求绝对无中断。数据库变更应同时兼容切换期间的新旧版本。切换顺序：
 
 1. 每次改动新建维护构建记录，记录基线 SHA、目标分支、变更和验收 TODO。
 2. 在 Gitee 固定到新 SHA，测试通过后部署到该分支对应的通道。
 3. Executor 在旧容器仍运行时启动新容器并执行健康检查。检查失败时新容器会被移除，旧路由和旧服务继续提供流量。
-4. 检查成功后平台更新该通道的网关路由；网关按配置的刷新周期（默认 10 秒）同步。等待刷新后，通过真实 Host 和路径检查网关响应、关键页面/API 和应用日志。
-5. 生产通道验证通过后记录完成；预览通道验证不会替代生产发布。旧容器目前保留作为回退保障，Executor 尚无自动回收功能，不得声称旧容器已删除。
+4. 检查成功后平台在事务中直接更新已发布路由、应用版本和构建状态，保留原路由快照及已有路由策略，不经过临时草稿状态；网关按配置的刷新周期（默认 10 秒）同步。等待刷新后，通过真实 Host 和路径检查网关响应、关键页面/API 和应用日志。
+5. 静态资源和客户端路由需匹配实际入口路径（例如 Vite `base`）；使用独立域名根路径时通过参数指定。生产通道验证通过后记录完成；预览通道验证不会替代生产发布。旧容器目前保留作为回退保障，Executor 尚无自动回收功能，不得声称旧容器已删除。
 
 若新版本验证失败，不要反复覆盖生产路由。保留失败构建和日志，按团队回滚策略重新部署上一个已知良好的 commit 到同一部署通道；这样会生成新的回滚构建记录，并在健康后切回该版本。记录触发原因、回滚 commit、验证结果和后续修复 TODO。网关切换后仍不可用时，立即停止自动重试并联系平台管理员。
 
 ## 失败、重试和最终交付
 
-代码或配置问题可以修复后重新测试，最多自动重试 3 次；每次重试追加日志，不删除原错误。仓库权限、令牌、配额、Docker、Executor、数据库或网关问题停止重试，记录失败阶段和可操作原因。失败时使用 `step --status FAILED` 或 `fail` 更新当前构建；不要创建假地址或把失败构建置为发布成功。
+开发阶段代码或配置问题可修复后重新测试，最多自动重试 3 次；中间错误用 `log --level ERROR` 追加，不删除原错误。只有最终失败才用 `step --status FAILED` 或 `fail` 结束构建。已提交 Executor 或已结束的构建不可重用；修复后部署或回滚必须新建构建记录。仓库权限、令牌、配额、Docker、Executor、数据库或网关问题停止重试，记录失败阶段和可操作原因。Executor 接手后的阶段和最终状态由回调更新，人工补充信息用 `log`；不要创建假地址或把失败构建置为发布成功。
 
 最终回复按本次工作提供：构建 ID、应用版本、Gitee 仓库与 commit、部署分支/通道、生产或预览网关地址、构建和测试结果。维护需求还要简述变更内容；失败或回滚时说明当前线上版本状态及未完成事项。只列出实际验证过的地址和结果。
+
+Executor 的回调队列持久化，但执行任务本身目前仍在线程池中，不支持进程重启后自动续跑。若进程在部署中退出，先由管理员核实容器和任务确已停止，再处理遗留构建及部署通道锁；不要直接释放锁并启动竞争任务。网关发布事务失败时，回调保留并重试，原路由不会以半完成状态提交。

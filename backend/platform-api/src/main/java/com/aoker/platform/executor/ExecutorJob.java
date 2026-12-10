@@ -11,7 +11,7 @@ public record ExecutorJob(
         String appName,
         @NotBlank String repositoryUrl,
         String branch,
-        String commit,
+        @NotBlank String commit,
         String deploymentName,
         String projectPath,
         String dockerfile,

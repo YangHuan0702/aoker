@@ -27,11 +27,29 @@ BASELINE_STAGES = [
     {"id": "checks", "title": "运行自检与测试", "phase": "AI"},
     {"id": "gitee-push", "title": "推送代码到 Gitee", "phase": "AI"},
     {"id": "backend-deploy", "title": "部署后端应用", "phase": "PIPELINE"},
-    {"id": "frontend-deploy", "title": "部署前端应用", "phase": "PIPELINE"},
     {"id": "gateway-publish", "title": "发布网关路由", "phase": "PIPELINE"},
 ]
 BASELINE_BY_ID = {stage["id"]: stage for stage in BASELINE_STAGES}
-PRE_PUBLISH_STAGES = [stage for stage in BASELINE_STAGES if stage["id"] != "gateway-publish"]
+MAINTENANCE_STAGE = {"id": "repository-inspect", "title": "检查已有仓库与变更影响", "phase": "AI"}
+BASELINE_BY_ID[MAINTENANCE_STAGE["id"]] = MAINTENANCE_STAGE
+
+
+def ensure_editable(build):
+    if build.get("status") != "BUILDING" or build.get("executorSubmittedAt"):
+        raise RuntimeError("该构建已结束或已交给 Executor；不能重写记录，请创建新的构建；日志仍可追加")
+
+
+def verify_ready(build):
+    progress = build.get("progress", [])
+    missing = [s.get("title", s["id"]) for s in progress if s.get("phase") == "AI"
+               and s.get("status") not in ("SUCCESS", "SKIPPED")]
+    for required in ("checks", "gitee-push"):
+        if not any(s.get("id") == required and s.get("status") == "SUCCESS" for s in progress):
+            missing.append(BASELINE_BY_ID[required]["title"])
+    if missing:
+        raise RuntimeError("以下阶段尚未完成：" + "、".join(dict.fromkeys(missing)))
+    if not build.get("todos") or any(item.get("status") != "DONE" for item in build["todos"]):
+        raise RuntimeError("请创建项目 TODO 并全部完成后部署")
 
 
 def now():
@@ -88,47 +106,51 @@ def start(args):
         raise RuntimeError(f"找不到待修改的应用 {app_id}")
     if existing and (existing.get("owner") != args.owner or existing.get("department") != args.department):
         raise RuntimeError("负责人或部门与已登记应用不一致；变更负责人/部门需先走平台变更流程")
-    if existing and existing.get("repositoryUrl") and args.repository_url and existing["repositoryUrl"].rstrip("/") != args.repository_url.rstrip("/"):
+    if existing and existing.get("repositoryUrl") and args.repository_url and existing["repositoryUrl"].rstrip("/").removesuffix(".git") != args.repository_url.rstrip("/").removesuffix(".git"):
         raise RuntimeError("Gitee 仓库与已登记应用不一致；不能在维护流程中替换应用仓库")
     build_id = args.build_id or f"build-{uuid.uuid4().hex[:12]}"
-    if any(item.get("id") == build_id for item in request("GET", "/api/platform/builds")):
+    builds = request("GET", "/api/platform/builds")
+    if any(item.get("id") == build_id for item in builds):
         raise RuntimeError(f"构建标识 {build_id} 已存在；每次构建必须使用新的 buildId")
+    version = max([int((existing or {}).get("version", 0))] +
+                  [int(b.get("version", 0)) for b in builds if b.get("appId") == app_id]) + 1
+    repository_url = args.repository_url or (existing or {}).get("repositoryUrl", "")
+    stages = [{**MAINTENANCE_STAGE} if existing and s["id"] == "repository-create" else {**s}
+              for s in BASELINE_STAGES]
     app = {
         "id": app_id, "name": args.name, "owner": args.owner,
         "department": args.department, "description": args.description,
-        "tier": args.tier, "status": "BUILDING", "version": 1,
-        "repositoryUrl": args.repository_url, "frontendUrl": "", "backendUrl": "",
+        "tier": args.tier, "status": "BUILDING", "version": 0,
+        "repositoryUrl": repository_url, "frontendUrl": "", "backendUrl": "",
     }
-    if existing:
-        app["status"] = "BUILDING"
-        app["version"] = int(existing.get("version", 0)) + 1
-        request("PATCH", "/api/platform/apps/" + urllib.parse.quote(app_id, safe=""), {
-            "version": app["version"]
-        })
-    else:
+    if not existing:
         request("POST", "/api/platform/apps", app)
     build = {
         "id": build_id, "appId": app_id, "appName": args.name,
         "owner": args.owner, "department": args.department,
         "status": "BUILDING", "source": "skills/build-system/SKILL.md",
-        "startedAt": now(), "updatedAt": now(), "commit": args.commit, "branch": args.branch,
-        "message": "修改已发布应用" if existing else "初始构建", "version": app["version"],
-        "stages": [stage["title"] for stage in BASELINE_STAGES],
-        "progress": [{**stage, "status": "TODO", "logs": []} for stage in BASELINE_STAGES],
+        "startedAt": now(), "updatedAt": now(), "baseCommit": args.commit, "commit": "", "branch": args.branch,
+        "buildType": "maintenance" if existing else "initial",
+        "message": "修改已发布应用" if existing else "初始构建", "version": version,
+        "stages": [stage["title"] for stage in stages],
+        "progress": [{**stage, "status": "TODO", "logs": []} for stage in stages],
         # TODO is intentionally empty: the LLM creates a project-specific plan.
         "todos": [],
-        "repositoryUrl": args.repository_url, "frontendUrl": "", "backendUrl": "", "publicUrl": "",
+        "repositoryUrl": repository_url, "frontendUrl": "", "backendUrl": "", "publicUrl": "",
     }
-    add_log(build, f"开始为应用“{args.name}”创建{ '维护' if existing else '初始' }构建记录；分支 {args.branch or 'main'}，版本 {app['version']}")
+    add_log(build, f"开始为应用“{args.name}”创建{ '维护' if existing else '初始' }构建记录；分支 {args.branch or 'main'}，构建序号 {version}")
     request("POST", "/api/platform/builds", build)
     print(json.dumps({"appId": app_id, "buildId": build_id, "status": "BUILDING",
-                      "minimumStages": BASELINE_STAGES,
+                      "minimumStages": stages,
                       "todos": [],
                       "nextAction": "根据需求生成项目专属 TODO，并通过 todo 命令上报；这些最低阶段可扩展但不可省略"}, ensure_ascii=False))
 
 
 def update_step(args):
     build = get_build(args.build_id)
+    ensure_editable(build)
+    if args.status == "SKIPPED" and (args.step_id not in ("backend-build", "frontend-build") or not args.message):
+        raise RuntimeError("只有本次无需修改的前/后端构建阶段可以跳过，且必须说明原因")
     progress = build.setdefault("progress", [])
     step = next((item for item in progress if item.get("id") == args.step_id), None)
     title = args.title or BASELINE_BY_ID.get(args.step_id, {}).get("title") or (step or {}).get("title", args.step_id)
@@ -157,7 +179,15 @@ def update_step(args):
 
 
 def add_note(args):
+    if args.kind == "log":
+        request("POST", "/api/executor/jobs/" + urllib.parse.quote(args.build_id, safe="") + "/events", {
+            "eventId": str(uuid.uuid4()), "timestamp": now(), "stepId": args.step_id,
+            "level": args.level, "message": args.message,
+        })
+        print("已追加日志")
+        return
     build = get_build(args.build_id)
+    ensure_editable(build)
     if args.kind == "todo":
         todos = build.setdefault("todos", [])
         item = next((x for x in todos if x.get("id") == args.todo_id), None)
@@ -179,6 +209,8 @@ def add_note(args):
 
 def deploy(args):
     build = get_build(args.build_id)
+    ensure_editable(build)
+    verify_ready(build)
     branch = args.branch or build.get("branch") or "main"
     repository_url = args.repository_url or build.get("repositoryUrl")
     if not repository_url:
@@ -186,7 +218,7 @@ def deploy(args):
     gateway_host = args.gateway_host or os.getenv("PLATFORM_GATEWAY_HOST")
     if not gateway_host:
         raise RuntimeError("请通过 --gateway-host 或 PLATFORM_GATEWAY_HOST 指定网关 Host")
-    channel = args.deployment_name or ("production" if branch == "main" else branch)
+    channel = args.deployment_name or ("production" if branch == "main" else "branch-production" if branch == "production" else branch)
     slug = re.sub(r"[^a-z0-9-]+", "-", channel.lower()).strip("-")
     if not slug:
         raise RuntimeError("部署通道名称无法转换为路由标识")
@@ -198,11 +230,11 @@ def deploy(args):
     if len(route_id) > 120 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}", route_id):
         raise RuntimeError("route-id 只能包含字母、数字、点、下划线、连字符，且最多 120 字符")
     gateway_path = args.gateway_path or (f"/{app_id}" if production else f"/preview/{app_id}/{slug}")
-    if not gateway_path.startswith("/") or ".." in gateway_path:
-        raise RuntimeError("gateway-path 必须以 / 开头且不能包含 ..")
-    commit = args.commit or build.get("commit") or ""
-    if commit and not re.fullmatch(r"[A-Fa-f0-9]{7,64}", commit):
-        raise RuntimeError("commit 必须是 Git commit SHA")
+    if len(gateway_path) > 450 or not re.fullmatch(r"/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*/?)?", gateway_path):
+        raise RuntimeError("gateway-path 必须是无通配符、无点路径段的绝对路径")
+    commit = args.commit or ""
+    if not re.fullmatch(r"[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64}", commit):
+        raise RuntimeError("部署必须通过 --commit 指定已推送的完整 Git commit SHA，不能使用基线 SHA 或浮动分支")
     build.update(repositoryUrl=repository_url, branch=branch, commit=commit, status="BUILDING", updatedAt=now())
     add_log(build, f"准备部署通道 {channel}：{branch} @ {commit or '分支最新提交'}，路由 {route_id}", step_id="backend-deploy")
     save_build(build)
@@ -229,6 +261,8 @@ def deploy(args):
 
 
 def wait_for_build(args):
+    if args.timeout_seconds <= 0 or args.interval_seconds <= 0:
+        raise RuntimeError("等待超时和轮询间隔必须大于零")
     deadline = time.monotonic() + args.timeout_seconds
     build = get_build(args.build_id)
     cursor = 0
@@ -253,15 +287,15 @@ def wait_for_build(args):
 
 def publish(args):
     build = get_build(args.build_id)
+    ensure_editable(build)
+    verify_ready(build)
+    if args.branch != "main":
+        raise RuntimeError("外部 publish 仅支持 main 生产发布；按分支部署请使用 deploy")
+    if not re.fullmatch(r"[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64}", args.commit):
+        raise RuntimeError("发布必须指定完整 commit SHA")
     progress = {item.get("id"): item for item in build.get("progress", [])}
-    missing = [stage["title"] for stage in PRE_PUBLISH_STAGES
-               if progress.get(stage["id"], {}).get("status") != "SUCCESS"]
-    if missing:
-        raise RuntimeError("以下步骤尚未成功，不能发布：" + "、".join(missing))
-    pending_todos = [item.get("title", item.get("id", "未命名任务"))
-                     for item in build.get("todos", []) if item.get("status") != "DONE"]
-    if pending_todos:
-        raise RuntimeError("LLM 规划的 TODO 尚未全部完成，请先逐项更新为 DONE：" + "、".join(pending_todos))
+    if progress.get("backend-deploy", {}).get("status") != "SUCCESS":
+        raise RuntimeError("外部部署必须先上报 backend-deploy 成功")
     app_id = build["appId"]
     path_prefix = "/" + app_id
     base_url = os.getenv("PLATFORM_PUBLIC_BASE_URL", "http://124.222.172.18:8081").rstrip("/")
@@ -307,7 +341,7 @@ def publish(args):
     request("PATCH", "/api/platform/apps/" + urllib.parse.quote(app_id, safe=""), {
         "status": "PUBLISHED", "repositoryUrl": args.gitee_url,
         "frontendUrl": args.frontend_url, "backendUrl": args.backend_url,
-        "publicUrl": public_url, "routeId": route_id, "version": 1,
+        "publicUrl": public_url, "routeId": route_id, "version": build.get("version", 1),
         "commit": args.commit,
     })
     print(json.dumps({"status": "PUBLISHED", "appId": app_id, "buildId": args.build_id,
@@ -317,10 +351,10 @@ def publish(args):
 
 def fail(args):
     build = get_build(args.build_id)
+    ensure_editable(build)
     build.update(status="FAILED", failure=args.message, failedStage=args.stage, updatedAt=now())
     add_log(build, f"{args.stage} 失败：{args.message}", "ERROR")
     save_build(build)
-    request("PATCH", "/api/platform/apps/" + urllib.parse.quote(build["appId"], safe=""), {"status": "FAILED"})
     print(f"已记录失败：{args.stage}")
 
 
@@ -359,7 +393,7 @@ def parser():
     p.add_argument("--build-id", required=True)
     p.add_argument("--repository-url")
     p.add_argument("--branch")
-    p.add_argument("--commit")
+    p.add_argument("--commit", required=True, help="本次已推送的完整 commit SHA")
     p.add_argument("--deployment-name", help="部署通道；production 使用正式路由，其他名称生成独立预览路由")
     p.add_argument("--route-id", help="显式指定网关路由 ID")
     p.add_argument("--gateway-host")

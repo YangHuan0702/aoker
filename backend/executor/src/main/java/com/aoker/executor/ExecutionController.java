@@ -32,7 +32,7 @@ public class ExecutionController {
     }
 
     private void authorize(String authorization) {
-        if (!token.isBlank() && !("Bearer " + token).equals(authorization))
+        if (token.isBlank() || !("Bearer " + token).equals(authorization))
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid platform token");
     }
 }

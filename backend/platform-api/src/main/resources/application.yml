@@ -11,7 +11,8 @@ spring:
 platform:
   executor:
     url: ${EXECUTOR_URL:http://localhost:8090}
-    token: ${PLATFORM_TOKEN:${EXECUTOR_TOKEN:}}
+    token: ${EXECUTOR_TOKEN:}
+    api-token: ${PLATFORM_TOKEN:${EXECUTOR_TOKEN:}}
     callback-url: ${EXECUTOR_CALLBACK_URL:http://localhost:8080/api/executor/jobs}
   gateway:
     public-base-url: ${GATEWAY_PUBLIC_BASE_URL:http://localhost:8081}

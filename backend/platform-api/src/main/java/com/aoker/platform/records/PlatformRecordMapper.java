@@ -11,6 +11,9 @@ public interface PlatformRecordMapper {
     @Select("SELECT resource, id, payload::text AS payload FROM platform_record WHERE resource=#{resource} AND id=#{id}")
     PlatformRecord findOne(@Param("resource") String resource, @Param("id") String id);
 
+    @Select("SELECT resource, id, payload::text AS payload FROM platform_record WHERE resource=#{resource} AND id=#{id} FOR UPDATE")
+    PlatformRecord lockOne(@Param("resource") String resource, @Param("id") String id);
+
     @Insert("INSERT INTO platform_record(resource,id,payload) VALUES(#{resource},#{id},CAST(#{payload} AS jsonb)) ON CONFLICT(resource,id) DO UPDATE SET payload=EXCLUDED.payload,updated_at=now()")
     int upsert(PlatformRecord record);
 
