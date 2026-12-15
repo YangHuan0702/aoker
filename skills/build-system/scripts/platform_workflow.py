@@ -180,10 +180,9 @@ def update_step(args):
 
 def add_note(args):
     if args.kind == "log":
-        request("POST", "/api/executor/jobs/" + urllib.parse.quote(args.build_id, safe="") + "/events", {
-            "eventId": str(uuid.uuid4()), "timestamp": now(), "stepId": args.step_id,
-            "level": args.level, "message": args.message,
-        })
+        build = get_build(args.build_id)
+        add_log(build, args.message, args.level, args.step_id)
+        build["updatedAt"] = now(); save_build(build)
         print("已追加日志")
         return
     build = get_build(args.build_id)
@@ -215,49 +214,17 @@ def deploy(args):
     repository_url = args.repository_url or build.get("repositoryUrl")
     if not repository_url:
         raise RuntimeError("构建记录没有 Gitee 仓库地址；请通过 --repository-url 提供")
-    gateway_host = args.gateway_host or os.getenv("PLATFORM_GATEWAY_HOST")
-    if not gateway_host:
-        raise RuntimeError("请通过 --gateway-host 或 PLATFORM_GATEWAY_HOST 指定网关 Host")
-    channel = args.deployment_name or ("production" if branch == "main" else "branch-production" if branch == "production" else branch)
-    slug = re.sub(r"[^a-z0-9-]+", "-", channel.lower()).strip("-")
-    if not slug:
-        raise RuntimeError("部署通道名称无法转换为路由标识")
     app_id = build["appId"]
-    production = channel == "production"
-    if not production:
-        slug = f"{slug[:48]}-{hashlib.sha256(channel.encode()).hexdigest()[:8]}"
-    route_id = args.route_id or (f"app-{app_id}" if production else f"app-{app_id}-{slug}")
-    if len(route_id) > 120 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}", route_id):
-        raise RuntimeError("route-id 只能包含字母、数字、点、下划线、连字符，且最多 120 字符")
-    gateway_path = args.gateway_path or (f"/{app_id}" if production else f"/preview/{app_id}/{slug}")
-    if len(gateway_path) > 450 or not re.fullmatch(r"/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*/?)?", gateway_path):
-        raise RuntimeError("gateway-path 必须是无通配符、无点路径段的绝对路径")
     commit = args.commit or ""
     if not re.fullmatch(r"[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64}", commit):
         raise RuntimeError("部署必须通过 --commit 指定已推送的完整 Git commit SHA，不能使用基线 SHA 或浮动分支")
     build.update(repositoryUrl=repository_url, branch=branch, commit=commit, status="BUILDING", updatedAt=now())
-    add_log(build, f"准备部署通道 {channel}：{branch} @ {commit or '分支最新提交'}，路由 {route_id}", step_id="backend-deploy")
+    image_tag = args.image_tag or commit
+    build["imageTag"] = image_tag
+    add_log(build, f"准备触发 Jenkins CI：{branch} @ {commit}，镜像 tag={image_tag}", step_id="ci-trigger")
     save_build(build)
-    payload = {
-        "buildId": args.build_id,
-        "appId": app_id,
-        "appName": build.get("appName", app_id),
-        "repositoryUrl": repository_url,
-        "branch": branch,
-        "commit": commit or None,
-        "deploymentName": channel,
-        "projectPath": args.project_path,
-        "dockerfile": args.dockerfile,
-        "containerPort": args.container_port,
-        "healthPath": args.health_path,
-        "gatewayHost": gateway_host,
-        "gatewayPath": gateway_path,
-        "routeId": route_id,
-        "owner": build.get("owner", "executor"),
-    }
-    result = request("POST", "/api/executor/jobs", payload)
-    print(json.dumps({**result, "branch": branch, "commit": commit, "deploymentName": channel,
-                      "routeId": route_id, "gatewayPath": gateway_path}, ensure_ascii=False, indent=2))
+    result = request("POST", "/api/cicd/builds/" + urllib.parse.quote(args.build_id, safe="") + "/ci", {"gitUrl": repository_url, "gitBranch": branch, "appName": build.get("appName", app_id), "imageTag": image_tag})
+    print(json.dumps({**result, "branch": branch, "commit": commit, "imageTag": image_tag}, ensure_ascii=False, indent=2))
 
 
 def wait_for_build(args):
@@ -272,12 +239,14 @@ def wait_for_build(args):
                   f"{event.get('stepId', '-')} {event.get('message', '')}")
         cursor = len(build.get("logs", []))
         status = build.get("status", "")
-        if status in ("PUBLISHED", "SUCCESS", "FAILED"):
+        if status in ("PUBLISHED", "SUCCESS", "FAILED") or (status == "CD_FAILED" and build.get("retryCount", 0) >= 3):
             print(json.dumps({key: build.get(key) for key in
-                              ("id", "status", "branch", "commit", "deploymentName", "routeId", "publicUrl", "failure")},
+                              ("id", "status", "branch", "commit", "imageTag", "ci", "cd", "retryCount", "routeId", "publicUrl", "failure")},
                              ensure_ascii=False, indent=2))
-            if status == "FAILED":
+            if status in ("FAILED", "CD_FAILED"):
                 raise RuntimeError(build.get("failure", "部署失败"))
+            if status in ("PUBLISHED", "SUCCESS") and (build.get("ci", {}).get("status") != "SUCCESS" or build.get("cd", {}).get("status") != "SUCCESS" or not any(step.get("id") == "gateway-publish" and step.get("status") == "SUCCESS" for step in build.get("progress", []))):
+                raise RuntimeError("构建状态与 CI、CD 或网关阶段不一致，请查看中台日志")
             return
         if time.monotonic() >= deadline:
             raise RuntimeError(f"等待构建超时；构建仍为 {status}，请使用 buildId {args.build_id} 查看详情")
@@ -389,25 +358,18 @@ def parser():
     p.add_argument("--step-id")
     p.set_defaults(func=add_note, kind="log")
 
-    p = commands.add_parser("deploy", help="将当前构建部署到 Executor 并自动健康检查、切换网关路由")
+    p = commands.add_parser("deploy", help="在 AI 中台触发 Jenkins CI，随后由系统自动执行 CD")
     p.add_argument("--build-id", required=True)
     p.add_argument("--repository-url")
     p.add_argument("--branch")
     p.add_argument("--commit", required=True, help="本次已推送的完整 commit SHA")
-    p.add_argument("--deployment-name", help="部署通道；production 使用正式路由，其他名称生成独立预览路由")
-    p.add_argument("--route-id", help="显式指定网关路由 ID")
-    p.add_argument("--gateway-host")
-    p.add_argument("--gateway-path")
-    p.add_argument("--project-path", default=".")
-    p.add_argument("--dockerfile", default="Dockerfile")
-    p.add_argument("--container-port", type=int, default=8080)
-    p.add_argument("--health-path", default="/healthz")
+    p.add_argument("--image-tag", default="")
     p.set_defaults(func=deploy)
 
-    p = commands.add_parser("wait", help="轮询构建并实时打印 Executor 日志直到成功或失败")
+    p = commands.add_parser("wait", help="轮询 AI 中台构建记录，直到 CI、CD 和网关发布完成")
     p.add_argument("--build-id", required=True)
     p.add_argument("--timeout-seconds", type=int, default=1800)
-    p.add_argument("--interval-seconds", type=int, default=3)
+    p.add_argument("--interval-seconds", type=int, default=10)
     p.set_defaults(func=wait_for_build)
 
     p = commands.add_parser("todo", help="新增或更新构建 TODO")

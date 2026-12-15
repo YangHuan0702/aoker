@@ -1,0 +1,11 @@
+server:
+  port: 8091
+deploy:
+  api-token: ${PLATFORM_TOKEN:}
+  platform-token: ${PLATFORM_TOKEN:}
+  helm-binary: ${HELM_BINARY:helm}
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info

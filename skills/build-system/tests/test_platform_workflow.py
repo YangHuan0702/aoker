@@ -34,7 +34,7 @@ class WorkflowChecks(unittest.TestCase):
             next(b for b in self.builds if b["id"] == body["id"]).update(copy.deepcopy(body))
         elif path.startswith("/api/platform/apps/"):
             self.app.update(body)
-        return {"buildId": (body or {}).get("buildId", "build-check"), "status": "BUILDING"}
+        return {"buildId": (body or {}).get("buildId", "build-check"), "status": "CI_QUEUED"}
 
     def run_command(self, *args):
         parsed = workflow.parser().parse_args(args)
@@ -55,9 +55,8 @@ class WorkflowChecks(unittest.TestCase):
         return build
 
     def deploy(self, build, *extra):
-        self.run_command("deploy", "--build-id", build["id"], "--gateway-host", "apps.local",
-                         "--commit", "b" * 40, *extra)
-        return next(body for method, path, body in reversed(self.writes) if path == "/api/executor/jobs")
+        self.run_command("deploy", "--build-id", build["id"], "--commit", "b" * 40, *extra)
+        return next(body for method, path, body in reversed(self.writes) if path.endswith("/ci"))
 
     def test_maintenance_preserves_active_release_and_history(self):
         before = copy.deepcopy(self.app)
@@ -77,19 +76,17 @@ class WorkflowChecks(unittest.TestCase):
             self.start("--build-id", "build-one")
         self.assertEqual(count, len(self.writes))
 
-    def test_preview_is_stable_and_different_branch_slugs_do_not_collide(self):
+    def test_deploy_sends_jenkins_parameters(self):
         build = self.ready()
         first = self.deploy(build)
-        self.assertTrue(first["gatewayPath"].startswith("/preview/demo/"))
-        self.assertNotEqual("app-demo", first["routeId"])
-        self.assertEqual(first["routeId"], self.deploy(build)["routeId"])
-        self.assertNotEqual(first["routeId"], self.deploy(build, "--branch", "feature-csv")["routeId"])
+        self.assertEqual("https://gitee.com/team/demo.git", first["gitUrl"])
+        self.assertEqual("feature/csv", first["gitBranch"])
+        self.assertEqual("Demo", first["appName"])
+        self.assertEqual("b" * 40, first["imageTag"])
 
     def test_production_requires_explicit_channel_for_feature_branch(self):
         build = self.ready()
-        self.assertEqual("app-demo", self.deploy(build, "--deployment-name", "production")["routeId"])
-        # A branch literally named production must still be a preview by default.
-        self.assertNotEqual("app-demo", self.deploy(build, "--branch", "production")["routeId"])
+        self.assertEqual("feature/csv", self.deploy(build, "--branch", "feature/csv")["gitBranch"])
 
     def test_deploy_requires_checks_todos_and_final_sha(self):
         build = self.ready()
@@ -117,13 +114,11 @@ class WorkflowChecks(unittest.TestCase):
 
     def test_log_appends_event_without_replacing_build(self):
         build = self.ready()
-        build["executorSubmittedAt"] = "now"
         self.run_command("log", "--build-id", build["id"], "--step-id", "checks", "--message", "Verified")
         method, path, event = self.writes[-1]
-        self.assertEqual("POST", method)
-        self.assertTrue(path.endswith("/events"))
-        self.assertEqual("checks", event["stepId"])
-        self.assertTrue(event["eventId"])
+        self.assertEqual("PATCH", method)
+        self.assertTrue(path.startswith("/api/platform/builds/"))
+        self.assertEqual("Verified", event["logs"][-1]["message"])
 
     def test_failed_maintenance_does_not_offline_live_application(self):
         build = self.ready()

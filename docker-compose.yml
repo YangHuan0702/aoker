@@ -12,6 +12,18 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+  deploy-server:
+    build:
+      context: ./backend
+      dockerfile: deploy-server/Dockerfile
+    environment:
+      PLATFORM_TOKEN: ${PLATFORM_TOKEN:-local-platform-token}
+      HELM_BINARY: ${HELM_BINARY:-helm}
+    ports: ["127.0.0.1:8091:8091"]
+    volumes:
+      - ~/.kube:/root/.kube:ro
+      - ~/.helm:/root/.helm:ro
+    restart: unless-stopped
   executor:
     build:
       context: ./backend
