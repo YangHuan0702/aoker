@@ -8,6 +8,16 @@ spring:
     username: ${DATABASE_USER:aoker}
     password: ${DATABASE_PASSWORD:aoker}
     driver-class-name: org.postgresql.Driver
+platform:
+  ci:
+    jenkins-url: ${JENKINS_URL:http://124.222.172.18:8080/job/common-ci/build}
+    jenkins-token: ${JENKINS_TOKEN:yanghuan}
+    api-token: ${PLATFORM_TOKEN:}
+    callback-token: ${PLATFORM_TOKEN:}
+    poll-ms: ${CI_POLL_MS:10000}
+  deploy-server:
+    url: ${DEPLOY_SERVER_URL:http://localhost:8091}
+    token: ${PLATFORM_TOKEN:}
 mybatis:
   configuration:
     map-underscore-to-camel-case: true

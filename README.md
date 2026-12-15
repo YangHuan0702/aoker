@@ -1,54 +1,51 @@
 # AI 中台
 
-参考 `AI 中台 · 控制台原型.html` 搭建的前后端分离控制台。前端使用 React 19、TypeScript、Vite、Ant Design；服务端使用 Java 21、Spring Boot 3、MyBatis、PostgreSQL。网关采用独立的 Spring Cloud Gateway 服务。
+AI 中台负责记录应用构建生命周期，并在代码推送后自动触发 Jenkins CI、deploy-server Helm CD 和网关发布。用户电脑上的 Agent 只负责生成代码、自检、推送 Gitee、上报日志和轮询构建状态。
 
 ## 项目结构
 
 ```text
-frontend/                 React + TypeScript 前端
-backend/                  Maven 后端聚合工程
-  platform-api/            Spring Boot 控制面 API
-  gateway/                 Spring Cloud Gateway 数据面
-docker-compose.yml         可选的本地 PostgreSQL
-workflow/SKILL.md          分发给 LLM 用户的应用构建 Skill
-workflow/scripts/          Skill 调用的中台生命周期上报脚本
-AI 中台 · 控制台原型.html  原型参考
+frontend/                         React + TypeScript + Vite 控制台
+backend/platform-api/             平台 API、CI/CD 编排、构建日志和网关控制面
+backend/deploy-server/            Helm 发布、健康检查、回滚和回调日志
+backend/gateway/                  Spring Cloud Gateway 数据面
+skills/build-system/              分发给用户的构建 Skill
+workflow/                         兼容旧分发路径，内容与 skills/build-system 同步
 ```
 
-## 本地开发
+## CI/CD 链路
 
-先安装 Node.js 20+、JDK 21 和 Maven 3.9+。本地 PostgreSQL 可用 Docker Compose 启动；若已有 PostgreSQL，直接设置 `DATABASE_URL`、`DATABASE_USER`、`DATABASE_PASSWORD` 指向该实例即可。仓库不依赖 Redis。
+1. Agent 调用 `start` 创建构建记录，在本地完成代码生成、自检和 Gitee 推送。
+2. Agent 调用 `deploy`，AI 中台向 Jenkins 发起远程构建请求。
+3. Jenkins 请求固定使用 `http://124.222.172.18:8080/job/common-ci/build?token=yanghuan`，JSON 参数为 `GIT_URL`、`GIT_BRANCH`、`APP_NAME`、`IMAGE_TAG`。
+4. AI 中台定时查询 Jenkins queue/build 状态。CI 成功后自动调用 deploy-server。
+5. deploy-server 执行 `helm upgrade --install`，回传命令入参、出参、退出码、耗时和健康检查结果。失败时按当前状态自动重试，最多 3 次。
+6. CD 健康检查通过后，AI 中台发布网关路由并把构建置为 `PUBLISHED`。
+7. Agent 用 `wait` 每 10 秒查询 `/api/platform/builds`，只有 CI、CD 和网关都成功时才向用户报告发布成功。
 
-前端终端：
+每次外部接口调用都会写入构建日志。日志保留时间、阶段、请求入参、HTTP 状态、响应体、命令输出、退出码和异常，凭证字段会脱敏。
+
+## 本地启动
+
+先准备 Node.js 20+、JDK 21、Maven 3.9+、PostgreSQL 和 Helm。设置 `PLATFORM_TOKEN`、`JENKINS_URL`、`JENKINS_TOKEN`、`DEPLOY_SERVER_URL` 后启动平台 API、deploy-server、网关和前端。默认端口为平台 API `8080`、deploy-server `8091`、网关 `8081`、前端 `5173`。
 
 ```bash
-cd frontend
-npm install
-npm run dev
+cd frontend && npm install && npm run dev
+cd backend && mvn -pl platform-api spring-boot:run
+cd backend && mvn -pl deploy-server spring-boot:run
 ```
 
-另开终端从 `backend/` 启动平台 API 和网关：
+在 `backend/` 运行 `mvn test` 可执行平台的 Helm 回调回归测试，覆盖回调重放、发布失败时保留现有路由和发布成功后更新应用版本。
+
+## 分发 Skill
+
+将 `skills/build-system/` 目录整体提供给用户的 LLM。用户完成代码推送后，使用：
 
 ```bash
-cd backend
-mvn -pl platform-api spring-boot:run
-mvn -pl gateway spring-boot:run
+python scripts/platform_workflow.py deploy --build-id "$BUILD_ID" \
+  --repository-url "$GIT_URL" --branch "$GIT_BRANCH" \
+  --commit "$COMMIT_SHA" --image-tag "$IMAGE_TAG"
+python scripts/platform_workflow.py wait --build-id "$BUILD_ID" --interval-seconds 10
 ```
 
-前端地址为 `http://localhost:5173`，平台 API 为 `http://localhost:8080`，网关为 `http://localhost:8081`。Flyway 首次启动时会建立 PostgreSQL 表并导入示例路由。前端开发服务器将 `/api` 代理到平台 API。
-
-## 网关设计
-
-Spring Cloud Gateway 适合原型要求的 Host/Path 路由和 Actuator 管理能力。控制面路由存储位于 PostgreSQL `gateway_route`，保存编辑会生成草稿，发布操作将草稿置为 `PUBLISHED`。平台向网关内部暴露 `/api/gateway/routes/published`；网关通过自定义 `RouteDefinitionLocator` 拉取已发布路由，并每 10 秒发布 `RefreshRoutesEvent` 刷新实例（可用 `ROUTE_REFRESH_MS` 调整）。这版不需要 Redis。
-
-不要将 Actuator Gateway 写接口暴露到公网。OIDC issuer、JWT 验签密钥、内网 CIDR、访问审计和密钥需通过环境配置与 Secret 注入，仓库默认值只用于本地开发。当前路由的编辑/发布/刷新可用；路由级限流、熔断和 OIDC 仍需在后续接入对应运行时过滤器。
-
-## 将构建 Skill 分发给用户
-
-将 `workflow/` 目录整体提供给用户的 LLM，其中包含 `SKILL.md` 和 `scripts/platform_workflow.py`。脚本使用标准库 Python，通过 `PLATFORM_API_URL`、`PLATFORM_TOKEN`、`PLATFORM_PUBLIC_BASE_URL` 和 `PLATFORM_GATEWAY_HOST` 配置中台接入；支持创建应用/构建记录、上报步骤与日志、管理 TODO、发布 Gitee/前后端地址及项目路径网关路由。生产令牌应由平台安全地签发和保管。
-
-构建详情页按新控制台原型展示 LLM/Skill 阶段、平台部署阶段、TODO、可筛选日志和最终交付地址。
-
-## 当前原型映射
-
-目前概览、应用、构建、审批、治理、用户权限、Skill/MCP 的演示记录均由 `/api/platform/{resource}` API 持久化至 PostgreSQL 的 JSONB 记录表；网关路由使用独立的强类型表。登录身份仍为演示管理员，尚未接入企业 OIDC SSO；构建目前是演示记录，不会实际调用 CI、镜像仓库或 Kubernetes。
+`workflow/` 保留为兼容路径。用户不需要直接访问 Jenkins、Helm、Kubernetes 或 deploy-server。
