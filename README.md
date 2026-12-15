@@ -9,7 +9,7 @@ frontend/                         React + TypeScript + Vite 控制台
 backend/platform-api/             平台 API、CI/CD 编排、构建日志和网关控制面
 backend/deploy-server/            Helm 发布、健康检查、回滚和回调日志
 backend/gateway/                  Spring Cloud Gateway 数据面
-skills/build-system/              分发给用户的构建 Skill
+skills/build-system/              分发给用户的新建与维护 Skill
 workflow/                         兼容旧分发路径，内容与 skills/build-system 同步
 ```
 
@@ -17,7 +17,7 @@ workflow/                         兼容旧分发路径，内容与 skills/build
 
 1. Agent 调用 `start` 创建构建记录，在本地完成代码生成、自检和 Gitee 推送。
 2. Agent 调用 `deploy`，AI 中台向 Jenkins 发起远程构建请求。
-3. Jenkins 请求固定使用 `http://124.222.172.18:8080/job/common-ci/build?token=yanghuan`，JSON 参数为 `GIT_URL`、`GIT_BRANCH`、`APP_NAME`、`IMAGE_TAG`。
+3. 新建静态前端应用时，Skill 默认使用根目录 Dockerfile 将页面产物和后端打入同一镜像。Jenkins 请求固定使用 `http://124.222.172.18:8080/job/common-ci/build?token=yanghuan`，JSON 参数为 `GIT_URL`、`GIT_BRANCH`、`APP_NAME`、`IMAGE_TAG`。
 4. AI 中台定时查询 Jenkins queue/build 状态。CI 成功后自动调用 deploy-server。
 5. deploy-server 执行 `helm upgrade --install`，回传命令入参、出参、退出码、耗时和健康检查结果。失败时按当前状态自动重试，最多 3 次。
 6. CD 健康检查通过后，AI 中台发布网关路由并把构建置为 `PUBLISHED`。
@@ -39,7 +39,7 @@ cd backend && mvn -pl deploy-server spring-boot:run
 
 ## 分发 Skill
 
-将 `skills/build-system/` 目录整体提供给用户的 LLM。用户完成代码推送后，使用：
+将 `skills/build-system/` 目录整体提供给用户的 LLM。首次登记时脚本会将 `appId` 写入应用仓库根目录的 `.aoker/app.json`，随代码提交。维护时在该仓库运行 `start --existing`，复用应用标识并创建本次的 `buildId`。用户完成代码推送后，使用：
 
 ```bash
 python scripts/platform_workflow.py deploy --build-id "$BUILD_ID" \

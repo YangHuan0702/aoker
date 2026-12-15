@@ -2,17 +2,19 @@
 """Report a generated application's build lifecycle to AI Platform."""
 
 import argparse
-import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 
 API = os.getenv("PLATFORM_API_URL", "http://124.222.172.18:8080").rstrip("/")
@@ -94,53 +96,136 @@ def add_log(build, message, level="INFO", step_id=None):
     build.setdefault("logs", []).append(event)
 
 
+def git_value(directory, *args):
+    result = subprocess.run(["git", "-C", str(directory), *args], capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def project_root(directory):
+    if directory:
+        root = Path(directory).resolve(strict=True)
+        if not root.is_dir():
+            raise RuntimeError("--project-dir 必须指向应用的项目目录")
+        return root
+    return Path(git_value(Path.cwd(), "rev-parse", "--show-toplevel") or Path.cwd())
+
+
+def bound_app(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("appId"), str) or not data["appId"]:
+        raise RuntimeError(f"{path} 缺少有效的 appId，请核对项目绑定")
+    return data["appId"]
+
+
+def bind_app(path, app_id):
+    path.parent.mkdir(exist_ok=True)
+    # Publish the complete file without overwriting a binding created by another process.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as f:
+        temp = Path(f.name)
+        json.dump({"appId": app_id}, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    try:
+        os.link(temp, path)
+    except FileExistsError:
+        if bound_app(path) != app_id:
+            raise RuntimeError(f"{path} 已绑定其他应用，请核对项目目录")
+    finally:
+        temp.unlink()
+
+
+def repository_key(url):
+    # Git accepts both ssh://git@host/org/repo and git@host:org/repo.
+    url = re.sub(r"^git@([^/:]+):", r"ssh://git@\1/", url)
+    parsed = urllib.parse.urlsplit(url.rstrip("/").removesuffix(".git"))
+    return (parsed.hostname, parsed.port, parsed.path)
+
+
 def start(args):
-    app_id = args.app_id
-    if not app_id or not all(c.islower() or c.isdigit() or c == "-" for c in app_id) or app_id[0] == "-" or app_id[-1] == "-":
-        raise RuntimeError("app-id 只能使用小写字母、数字和连字符，且不能以连字符开头或结尾")
+    root = project_root(args.project_dir)
+    binding = root / ".aoker" / "app.json"
+    bound_id = bound_app(binding)
+    if bound_id and args.app_id and bound_id != args.app_id:
+        raise RuntimeError(f"项目已绑定 {bound_id}，与 --app-id 不一致")
+    git_root = git_value(root, "rev-parse", "--show-toplevel")
+    in_repo = bool(git_root) and Path(git_root).resolve() == root.resolve()
+    origin = git_value(root, "remote", "get-url", "origin") if in_repo else ""
+    if origin and args.repository_url and repository_key(origin) != repository_key(args.repository_url):
+        raise RuntimeError("Gitee 仓库与项目 origin 不一致，请核对项目目录和仓库")
+    repo = args.repository_url or origin
+    parsed_repo = urllib.parse.urlsplit(repo) if "://" in repo else None
+    if parsed_repo and parsed_repo.scheme in ("http", "https") and (parsed_repo.username or parsed_repo.query):
+        if args.repository_url:
+            raise RuntimeError("请提供不含凭据和查询参数的仓库地址")
+        repo = urllib.parse.urlunsplit((parsed_repo.scheme, parsed_repo.netloc.rsplit("@", 1)[-1], parsed_repo.path, "", ""))
     apps = request("GET", "/api/platform/apps")
+    app_id = bound_id or args.app_id
+    if not bound_id and repo:
+        matches = [a["id"] for a in apps if a.get("repositoryUrl") and
+                   repository_key(a["repositoryUrl"]) == repository_key(repo)]
+        if len(matches) == 1 and not app_id:
+            app_id = matches[0]
+        elif matches and (app_id not in matches or (len(matches) > 1 and not args.existing)):
+            raise RuntimeError("仓库已登记，请核对中台 appId，再用 --existing --app-id 恢复项目绑定")
+    if not isinstance(app_id, str) or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", app_id):
+        raise RuntimeError("无法确定应用标识；新应用需提供小写字母、数字或连字符组成的 --app-id；旧应用请核对中台登记")
     existing = next((item for item in apps if item.get("id") == app_id), None)
-    if existing and not args.existing:
-        raise RuntimeError(f"应用标识 {app_id} 已存在；请使用修改已发布应用的流程，不能覆盖现有应用")
-    if args.existing and not existing:
-        raise RuntimeError(f"找不到待修改的应用 {app_id}")
-    if existing and (existing.get("owner") != args.owner or existing.get("department") != args.department):
-        raise RuntimeError("负责人或部门与已登记应用不一致；变更负责人/部门需先走平台变更流程")
-    if existing and existing.get("repositoryUrl") and args.repository_url and existing["repositoryUrl"].rstrip("/").removesuffix(".git") != args.repository_url.rstrip("/").removesuffix(".git"):
+    if (bound_id or args.existing) and not existing:
+        raise RuntimeError(f"中台找不到项目绑定的应用 {app_id}，请核对平台和 appId")
+    if existing and args.app_id and not (bound_id or args.existing):
+        raise RuntimeError(f"应用标识 {app_id} 已存在；请核对后使用 --existing 恢复绑定")
+    registration = existing or {}
+    if existing and repo and existing.get("repositoryUrl") and repository_key(repo) != repository_key(existing["repositoryUrl"]):
         raise RuntimeError("Gitee 仓库与已登记应用不一致；不能在维护流程中替换应用仓库")
+    for key in ("owner", "department"):
+        if existing and getattr(args, key) and registration.get(key) != getattr(args, key):
+            raise RuntimeError("负责人或部门与已登记应用不一致")
+    name = registration.get("name") or args.name
+    owner = registration.get("owner") or args.owner
+    department = registration.get("department") or args.department
+    if not all((name, owner, department)):
+        raise RuntimeError("请提供缺少的应用名称、负责人和部门（--name、--owner、--department）")
+    branch = args.branch or (git_value(root, "branch", "--show-current") if in_repo else "") or "main"
+    base_commit = args.commit or (git_value(root, "rev-parse", "--verify", "HEAD") if existing and in_repo else "")
     build_id = args.build_id or f"build-{uuid.uuid4().hex[:12]}"
     builds = request("GET", "/api/platform/builds")
     if any(item.get("id") == build_id for item in builds):
         raise RuntimeError(f"构建标识 {build_id} 已存在；每次构建必须使用新的 buildId")
     version = max([int((existing or {}).get("version", 0))] +
                   [int(b.get("version", 0)) for b in builds if b.get("appId") == app_id]) + 1
-    repository_url = args.repository_url or (existing or {}).get("repositoryUrl", "")
+    repository_url = registration.get("repositoryUrl") or repo
     stages = [{**MAINTENANCE_STAGE} if existing and s["id"] == "repository-create" else {**s}
               for s in BASELINE_STAGES]
     app = {
-        "id": app_id, "name": args.name, "owner": args.owner,
-        "department": args.department, "description": args.description,
+        "id": app_id, "name": name, "owner": owner,
+        "department": department, "description": args.description,
         "tier": args.tier, "status": "BUILDING", "version": 0,
         "repositoryUrl": repository_url, "frontendUrl": "", "backendUrl": "",
     }
     if not existing:
         request("POST", "/api/platform/apps", app)
+    if not bound_id:
+        bind_app(binding, app_id)
     build = {
-        "id": build_id, "appId": app_id, "appName": args.name,
-        "owner": args.owner, "department": args.department,
+        "id": build_id, "appId": app_id, "appName": name,
+        "owner": owner, "department": department,
         "status": "BUILDING", "source": "skills/build-system/SKILL.md",
-        "startedAt": now(), "updatedAt": now(), "baseCommit": args.commit, "commit": "", "branch": args.branch,
+        "startedAt": now(), "updatedAt": now(), "baseCommit": base_commit, "commit": "", "branch": branch,
         "buildType": "maintenance" if existing else "initial",
-        "message": "修改已发布应用" if existing else "初始构建", "version": version,
+        "message": "维护已登记应用" if existing else "初始构建", "version": version,
         "stages": [stage["title"] for stage in stages],
         "progress": [{**stage, "status": "TODO", "logs": []} for stage in stages],
         # TODO is intentionally empty: the LLM creates a project-specific plan.
         "todos": [],
         "repositoryUrl": repository_url, "frontendUrl": "", "backendUrl": "", "publicUrl": "",
     }
-    add_log(build, f"开始为应用“{args.name}”创建{ '维护' if existing else '初始' }构建记录；分支 {args.branch or 'main'}，构建序号 {version}")
+    add_log(build, f"开始为应用“{name}”创建{ '维护' if existing else '初始' }构建记录；分支 {branch or 'main'}，构建序号 {version}")
     request("POST", "/api/platform/builds", build)
     print(json.dumps({"appId": app_id, "buildId": build_id, "status": "BUILDING",
+                      "buildType": build["buildType"], "bindingFile": str(binding),
+                      "appStatus": registration.get("status") if existing else "BUILDING",
                       "minimumStages": stages,
                       "todos": [],
                       "nextAction": "根据需求生成项目专属 TODO，并通过 todo 命令上报；这些最低阶段可扩展但不可省略"}, ensure_ascii=False))
@@ -207,7 +292,13 @@ def add_note(args):
 
 
 def deploy(args):
+    root = project_root(args.project_dir)
     build = get_build(args.build_id)
+    project_id = bound_app(root / ".aoker" / "app.json")
+    if project_id and project_id != build["appId"]:
+        raise RuntimeError("buildId 所属应用与项目绑定的 appId 不一致")
+    if args.repository_url and build.get("repositoryUrl") and repository_key(args.repository_url) != repository_key(build["repositoryUrl"]):
+        raise RuntimeError("部署仓库与本次构建登记的仓库不一致")
     ensure_editable(build)
     verify_ready(build)
     branch = args.branch or build.get("branch") or "main"
@@ -332,13 +423,14 @@ def parser():
     commands = root.add_subparsers(dest="command", required=True)
     p = commands.add_parser("start", help="创建应用与初始构建中记录")
     for flag in ("name", "app-id", "owner", "department"):
-        p.add_argument("--" + flag, required=True)
+        p.add_argument("--" + flag)
+    p.add_argument("--project-dir", help="应用项目根目录，默认取当前 Git 仓库根目录")
     p.add_argument("--description", default="")
     p.add_argument("--tier", choices=("small", "medium"), default="small")
     p.add_argument("--existing", action="store_true", help="为已登记应用创建新版本构建记录")
     p.add_argument("--build-id")
     p.add_argument("--repository-url", default="")
-    p.add_argument("--branch", default="main")
+    p.add_argument("--branch")
     p.add_argument("--commit", default="")
     p.set_defaults(func=start)
 
@@ -360,6 +452,7 @@ def parser():
 
     p = commands.add_parser("deploy", help="在 AI 中台触发 Jenkins CI，随后由系统自动执行 CD")
     p.add_argument("--build-id", required=True)
+    p.add_argument("--project-dir", help="应用项目根目录，用于核对 buildId")
     p.add_argument("--repository-url")
     p.add_argument("--branch")
     p.add_argument("--commit", required=True, help="本次已推送的完整 commit SHA")
@@ -400,6 +493,6 @@ if __name__ == "__main__":
     args = parser().parse_args()
     try:
         args.func(args)
-    except (RuntimeError, KeyError, ValueError) as exc:
+    except (RuntimeError, KeyError, ValueError, OSError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         sys.exit(1)

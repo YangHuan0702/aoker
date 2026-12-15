@@ -2,6 +2,9 @@
 import copy
 import importlib.util
 import io
+import json
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -13,7 +16,11 @@ spec.loader.exec_module(workflow)
 
 class WorkflowChecks(unittest.TestCase):
     def setUp(self):
-        self.app = dict(id="demo", owner="alice", department="dev", status="PUBLISHED", version=3,
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.project = Path(temporary.name)
+        self.binding = self.project / ".aoker/app.json"
+        self.app = dict(id="demo", name="Demo", owner="alice", department="dev", status="PUBLISHED", version=3,
                         repositoryUrl="https://gitee.com/team/demo.git", publicUrl="https://apps/demo/")
         self.builds = []
         self.writes = []
@@ -28,7 +35,9 @@ class WorkflowChecks(unittest.TestCase):
         if method == "GET":
             return copy.deepcopy([self.app] if path.endswith("apps") else self.builds)
         self.writes.append((method, path, copy.deepcopy(body)))
-        if path == "/api/platform/builds":
+        if path == "/api/platform/apps":
+            self.app = copy.deepcopy(body)
+        elif path == "/api/platform/builds":
             self.builds.append(copy.deepcopy(body))
         elif path.startswith("/api/platform/builds/"):
             next(b for b in self.builds if b["id"] == body["id"]).update(copy.deepcopy(body))
@@ -37,6 +46,8 @@ class WorkflowChecks(unittest.TestCase):
         return {"buildId": (body or {}).get("buildId", "build-check"), "status": "CI_QUEUED"}
 
     def run_command(self, *args):
+        if args[0] in ("start", "deploy"):
+            args = (*args, "--project-dir", str(self.project))
         parsed = workflow.parser().parse_args(args)
         parsed.func(parsed)
 
@@ -68,6 +79,51 @@ class WorkflowChecks(unittest.TestCase):
         self.assertEqual("a" * 40, self.builds[0]["baseCommit"])
         self.assertEqual("", self.builds[0]["commit"])
         self.assertIn("repository-inspect", [s["id"] for s in self.builds[0]["progress"]])
+
+    def test_new_project_and_later_maintenance_share_app_identity(self):
+        self.run_command("start", "--name", "Second", "--app-id", "second", "--owner", "bob", "--department", "dev")
+        self.assertEqual({"appId": "second"}, json.loads(self.binding.read_text()))
+        self.run_command("start")
+        self.assertEqual(["initial", "maintenance"], [b["buildType"] for b in self.builds])
+        self.assertEqual(["second", "second"], [b["appId"] for b in self.builds])
+        self.assertEqual(2, len({b["id"] for b in self.builds}))
+        self.assertEqual(1, sum(path == "/api/platform/apps" for _, path, _ in self.writes))
+
+    def test_old_checkout_recovers_binding_from_ssh_origin(self):
+        subprocess.run(["git", "init", "-q", "-b", "feature/csv", str(self.project)], check=True)
+        subprocess.run(["git", "-C", str(self.project), "remote", "add", "origin", "git@gitee.com:team/demo.git"], check=True)
+        self.run_command("start", "--existing")
+        self.assertEqual("demo", json.loads(self.binding.read_text())["appId"])
+        self.assertEqual("feature/csv", self.builds[0]["branch"])
+        self.assertEqual(self.app["repositoryUrl"], self.builds[0]["repositoryUrl"])
+
+    def test_multiple_apps_in_legacy_repo_require_explicit_choice(self):
+        other = {**self.app, "id": "other"}
+        with patch.object(workflow, "request", return_value=[self.app, other]) as api:
+            with self.assertRaises(RuntimeError):
+                self.run_command("start", "--existing", "--repository-url", self.app["repositoryUrl"])
+            api.assert_called_once_with("GET", "/api/platform/apps")
+        self.assertFalse(self.binding.exists())
+
+    def test_unresolved_maintenance_and_conflicting_identity_do_not_write(self):
+        with self.assertRaises(RuntimeError):
+            self.run_command("start", "--existing", "--app-id", "unknown")
+        self.assertFalse(self.binding.exists())
+        self.binding.parent.mkdir()
+        self.binding.write_text('{"appId":"unknown"}')
+        with self.assertRaises(RuntimeError):
+            self.run_command("start", "--app-id", "demo")
+        with self.assertRaises(RuntimeError):
+            self.run_command("start")
+        self.assertEqual([], self.writes)
+
+    def test_deploy_rejects_other_projects_build(self):
+        build = self.ready()
+        self.binding.write_text('{"appId":"other"}')
+        count = len(self.writes)
+        with self.assertRaises(RuntimeError):
+            self.deploy(build)
+        self.assertEqual(count, len(self.writes))
 
     def test_duplicate_id_cannot_overwrite_history(self):
         self.start("--build-id", "build-one")
