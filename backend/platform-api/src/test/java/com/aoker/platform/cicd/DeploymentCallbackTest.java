@@ -2,6 +2,7 @@ package com.aoker.platform.cicd;
 
 import com.aoker.platform.gateway.GatewayRoute;
 import com.aoker.platform.gateway.GatewayRouteMapper;
+import com.aoker.platform.records.ApplicationIdentity;
 import com.aoker.platform.records.PlatformRecord;
 import com.aoker.platform.records.PlatformRecordMapper;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -19,7 +20,7 @@ class DeploymentCallbackTest {
     private final PlatformRecordMapper records = mock(PlatformRecordMapper.class);
     private final GatewayRouteMapper routes = mock(GatewayRouteMapper.class);
     private final CiCdController controller = new CiCdController(records, mock(JenkinsClient.class),
-            routes, json, "api", "callback");
+            routes, json, new ApplicationIdentity(records, json), "api", "callback");
     private PlatformRecord build = new PlatformRecord("builds", "b1", """
             {"id":"b1","appId":"demo","version":4,"namespace":"staging","status":"CD_RUNNING",
              "logs":[{"message":"build started"}]}
@@ -28,6 +29,12 @@ class DeploymentCallbackTest {
     @BeforeEach
     void persistBuildUpdates() {
         when(records.lockOne("builds", "b1")).thenAnswer(call -> build);
+        when(records.findOne(eq("apps"), anyString())).thenAnswer(call -> {
+            var app = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(build.payload());
+            app.put("id", call.getArgument(1, String.class));
+            return new PlatformRecord("apps", app.path("id").asText(), app.toString());
+        });
+        when(records.patch(eq("apps"), anyString(), anyString())).thenReturn(1);
         when(records.upsert(any(PlatformRecord.class))).thenAnswer(call -> {
             build = call.getArgument(0);
             return 1;
@@ -57,6 +64,47 @@ class DeploymentCallbackTest {
         assertEquals(2, saved.path("logs").size());
         assertEquals("build started", saved.at("/logs/0/message").asText());
         assertEquals(event.request(), saved.at("/logs/1/request"));
+    }
+
+    @Test
+    void frontendPublishesSystemPageRoute() throws Exception {
+        assertComponentRoute("frontend", "/report/**", 10, "http://apps.internal/report/");
+    }
+
+    @Test
+    void backendPublishesHigherPriorityApiRoute() throws Exception {
+        assertComponentRoute("backend", "/report/api/**", 5, "http://apps.internal/report/api/");
+    }
+
+    private void assertComponentRoute(String component, String path, int order, String publicUrl) throws Exception {
+        var data = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(build.payload());
+        data.put("appId", "report-" + component).put("systemId", "report")
+                .put("component", component).put("gatewayHost", "apps.internal")
+                .put("repositoryUrl", "https://gitee.com/team/report-" + component + ".git")
+                .put("commit", "a".repeat(40));
+        data.putObject("ci").put("status", "SUCCESS").put("verifiedCommit", "a".repeat(40));
+        build = new PlatformRecord("builds", "b1", data.toString());
+        when(routes.publishDeployment(any())).thenReturn(1);
+        DeployCallback event = json.readValue("""
+                {"eventId":"ready","status":"PUBLISHED","stepId":"helm-health","exitCode":0}
+                """, DeployCallback.class);
+        controller.event("b1", "Bearer callback", event);
+        controller.event("b1", "Bearer callback", event);
+
+        var route = ArgumentCaptor.forClass(GatewayRoute.class);
+        verify(routes).publishDeployment(route.capture());
+        assertEquals("app-report-" + component, route.getValue().id());
+        assertEquals(path, route.getValue().path());
+        assertEquals(order, route.getValue().order());
+        assertEquals(1, route.getValue().stripPrefix());
+        assertEquals("http://report-" + component + ".staging.svc:80", route.getValue().uri());
+        JsonNode saved = json.readTree(build.payload());
+        assertEquals(publicUrl, saved.path(component + "Url").asText());
+        assertEquals("PUBLISHED", saved.path("status").asText());
+        var patch = ArgumentCaptor.forClass(String.class);
+        verify(records).patch(eq("apps"), eq("report-" + component), patch.capture());
+        assertEquals(component, json.readTree(patch.getValue()).path("component").asText());
+        assertEquals("report", json.readTree(patch.getValue()).path("systemId").asText());
     }
 
     @Test

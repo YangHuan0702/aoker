@@ -1,5 +1,6 @@
 package com.aoker.platform.cicd;
 
+import com.aoker.platform.records.ApplicationIdentity;
 import com.aoker.platform.records.PlatformRecord;
 import com.aoker.platform.records.PlatformRecordMapper;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -7,42 +8,157 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.Map;
 
 @Component
 public class CiCdPoller {
-    private final PlatformRecordMapper records; private final JenkinsClient jenkins; private final DeployServerClient deploy; private final ObjectMapper json;
-    public CiCdPoller(PlatformRecordMapper records,JenkinsClient jenkins,DeployServerClient deploy,ObjectMapper json){this.records=records;this.jenkins=jenkins;this.deploy=deploy;this.json=json;}
-    @Scheduled(fixedDelayString="${platform.ci.poll-ms:10000}")
-    public void poll(){
-        for(PlatformRecord row:records.findAll("builds")){
-            try{ObjectNode b=(ObjectNode)json.readTree(row.payload());String status=b.path("status").asText();
-                if("CI_QUEUED".equals(status)||"CI_RUNNING".equals(status)) pollCi(b);
-                else if("CD_FAILED".equals(status) && b.path("retryCount").asInt(0) < 3) { b.put("retryCount", b.path("retryCount").asInt(0)+1); append(b,"retry","WARN","CD 失败，按当前状态自动重试第 "+b.path("retryCount").asInt()+" 次"); triggerDeploy(b); }
-            }catch(Exception e){try{ObjectNode failed=(ObjectNode)json.readTree(row.payload());append(failed,"ci-status","ERROR","CI/CD 状态轮询异常："+e.getMessage());save(failed);}catch(Exception ignored){System.err.println("CI/CD poll failed: "+e.getMessage());}}
+    private final PlatformRecordMapper records;
+    private final JenkinsClient jenkins;
+    private final DeployServerClient deploy;
+    private final ObjectMapper json;
+    private final ApplicationIdentity identity;
+    private final TransactionTemplate transactions;
+
+    public CiCdPoller(PlatformRecordMapper records, JenkinsClient jenkins, DeployServerClient deploy,
+                      ObjectMapper json, ApplicationIdentity identity, PlatformTransactionManager transactionManager) {
+        this.records = records;
+        this.jenkins = jenkins;
+        this.deploy = deploy;
+        this.json = json;
+        this.identity = identity;
+        this.transactions = new TransactionTemplate(transactionManager);
+    }
+
+    @Scheduled(fixedDelayString = "${platform.ci.poll-ms:10000}")
+    public void poll() {
+        for (PlatformRecord row : records.findAll("builds")) {
+            // Read the current state under the same row lock used by API updates and callbacks.
+            transactions.executeWithoutResult(transaction -> pollLocked(row.id()));
         }
     }
-    private void pollCi(ObjectNode b){
-        ObjectNode ci=b.with("ci"); String queue=ci.path("queueUrl").asText(""); String buildUrl=ci.path("buildUrl").asText("");
-        JenkinsClient.Result result; String pollUrl;
-        if(!buildUrl.isBlank()) pollUrl=buildUrl+(buildUrl.endsWith("/")?"":"/")+"api/json"; else if(!queue.isBlank()) pollUrl=queue+(queue.endsWith("/")?"":"/")+"api/json"; else return;
-        append(b,"ci-status","INFO","Jenkins 状态查询入参：GET "+pollUrl);
-        try { result=jenkins.get(pollUrl); } catch(Exception e) { append(b,"ci-status","ERROR","Jenkins 状态查询异常："+e.getMessage());save(b);return; }
-        append(b,"ci-status","INFO","Jenkins 状态查询出参：HTTP "+result.status()+"，Location="+result.location()+"，Body="+result.body());
-        try { JsonNode n=result.body()==null?json.nullNode():json.readTree(result.body());
-            if(buildUrl.isBlank() && n.has("executable")){ci.put("buildUrl",n.path("executable").path("url").asText());ci.put("buildNumber",n.path("executable").path("number").asInt());b.put("status","CI_RUNNING");save(b);return;}
-            if(n.path("building").asBoolean(true)) {b.put("status","CI_RUNNING");save(b);return;}
-            String resultName=n.path("result").asText(""); if("SUCCESS".equals(resultName)){ci.put("status","SUCCESS");b.put("status","CD_QUEUED");append(b,"ci","INFO","CI 构建成功，开始调用 deploy-server"); triggerDeploy(b);} else if(!resultName.isBlank()){ci.put("status","FAILED");b.put("status","FAILED").put("failure","Jenkins CI 结果："+resultName);append(b,"ci","ERROR","CI 失败："+resultName);save(b);}
-        }catch(Exception e){append(b,"ci-status","ERROR","解析 Jenkins 出参失败："+e.getMessage());save(b);}
+
+    private void pollLocked(String buildId) {
+        PlatformRecord row = records.lockOne("builds", buildId);
+        if (row == null) return;
+        ObjectNode build;
+        try {
+            build = (ObjectNode) json.readTree(row.payload());
+        } catch (Exception error) {
+            System.err.println("Invalid build JSON: " + buildId);
+            return;
+        }
+        try {
+            String status = build.path("status").asText();
+            if ("CI_QUEUED".equals(status) || "CI_RUNNING".equals(status)) {
+                pollCi(build);
+            } else if ("CD_FAILED".equals(status) && build.path("retryCount").asInt() < 3) {
+                build.put("retryCount", build.path("retryCount").asInt() + 1);
+                append(build, "retry", "WARN", "CD 失败，自动重试第 " + build.path("retryCount").asInt() + " 次");
+                triggerDeploy(build);
+            }
+        } catch (Exception error) {
+            append(build, "ci-status", "ERROR", "CI/CD 状态轮询异常 " + error.getMessage());
+            save(build);
+        }
     }
-    private void triggerDeploy(ObjectNode b){
-        b.put("status","CD_QUEUED"); save(b);
-        Map<String,Object> payload=Map.of("buildId",b.path("id").asText(),"appId",b.path("appId").asText(),"releaseName",b.path("appId").asText(),"namespace",b.path("namespace").asText("default"),"chart",b.path("helmChart").asText("./deploy/helm"),"imageTag",b.path("ci").path("imageTag").asText(),"callbackUrl",System.getenv().getOrDefault("PLATFORM_CALLBACK_BASE_URL","http://localhost:8080")+"/api/cicd/builds/"+b.path("id").asText()+"/events");
-        append(b,"cd-trigger","INFO","deploy-server 请求入参："+payload);
-        try{DeployServerClient.Result r=deploy.deploy(payload);append(b,"cd-trigger","INFO","deploy-server 响应出参：HTTP "+r.status()+"，Body="+r.body());b.put("status","CD_RUNNING");b.with("cd").put("status","RUNNING").put("responseStatus",r.status()).put("responseBody",r.body());save(b);}catch(Exception e){b.put("status","FAILED").put("failure",e.getMessage());append(b,"cd-trigger","ERROR","deploy-server 调用失败："+e.getMessage());save(b);}
+
+    private void pollCi(ObjectNode build) throws Exception {
+        ObjectNode ci = build.with("ci");
+        String queueUrl = ci.path("queueUrl").asText();
+        String buildUrl = ci.path("buildUrl").asText();
+        String target = buildUrl.isBlank() ? queueUrl : buildUrl;
+        if (target.isBlank()) return;
+        String pollUrl = target + (target.endsWith("/") ? "" : "/") + "api/json";
+        append(build, "ci-status", "INFO", "Jenkins 状态查询入参 GET " + pollUrl);
+        JenkinsClient.Result result = jenkins.get(pollUrl);
+        append(build, "ci-status", "INFO", "Jenkins 状态查询出参 HTTP " + result.status() + "，Body=" + result.body());
+        JsonNode response = result.body() == null ? json.nullNode() : json.readTree(result.body());
+        if (buildUrl.isBlank() && response.has("executable")) {
+            ci.put("buildUrl", response.path("executable").path("url").asText());
+            ci.put("buildNumber", response.path("executable").path("number").asInt());
+            build.put("status", "CI_RUNNING");
+            save(build);
+            return;
+        }
+        if (response.path("building").asBoolean(true)) {
+            build.put("status", "CI_RUNNING");
+            save(build);
+            return;
+        }
+        String outcome = response.path("result").asText();
+        if (outcome.isBlank()) {
+            save(build);
+            return;
+        }
+        String verified = verifiedCommit(response, build.path("commit").asText());
+        if (!"SUCCESS".equals(outcome) || verified.isBlank()) {
+            ci.put("status", "FAILED");
+            String failure = "SUCCESS".equals(outcome) ? "Jenkins 缺少匹配提交的 SCM 构建证据" : "Jenkins CI 结果 " + outcome;
+            build.put("status", "FAILED").put("failure", failure);
+            append(build, "ci", "ERROR", failure);
+            save(build);
+            return;
+        }
+        ci.put("verifiedCommit", verified).put("verifiedAt", Instant.now().toString()).put("status", "SUCCESS");
+        build.put("status", "CD_QUEUED");
+        append(build, "ci", "INFO", "CI 构建及 commit 核验成功，开始调用 deploy-server");
+        triggerDeploy(build);
     }
-    private void save(ObjectNode b){records.upsert(new PlatformRecord("builds",b.path("id").asText(),b.toString()));}
-    private void append(ObjectNode b,String step,String level,String msg){b.withArray("logs").addObject().put("time",Instant.now().toString()).put("level",level).put("stepId",step).put("message",msg);b.put("updatedAt",Instant.now().toString());}
+
+    private String verifiedCommit(JsonNode response, String expected) {
+        if (!expected.matches("[a-fA-F0-9]{40}|[a-fA-F0-9]{64}")) return "";
+        var revisions = new HashSet<String>();
+        revisions.add(response.path("lastBuiltRevision").path("SHA1").asText());
+        for (JsonNode action : response.path("actions")) {
+            revisions.add(action.path("lastBuiltRevision").path("SHA1").asText());
+        }
+        return revisions.stream().anyMatch(expected::equalsIgnoreCase) ? expected : "";
+    }
+
+    private void triggerDeploy(ObjectNode build) {
+        identity.validateBuild(build);
+        if (!"SUCCESS".equals(build.path("ci").path("status").asText())
+                || !build.path("commit").asText().equals(build.path("ci").path("verifiedCommit").asText())
+                || build.path("commit").asText().isBlank()) {
+            build.put("status", "FAILED").put("failure", "部署缺少已核验的 CI commit");
+            save(build);
+            return;
+        }
+        build.put("status", "CD_QUEUED");
+        save(build);
+        Map<String, Object> payload = Map.of(
+                "systemId", build.path("systemId").asText(), "buildId", build.path("id").asText(),
+                "appId", build.path("appId").asText(), "releaseName", build.path("appId").asText(),
+                "namespace", build.path("namespace").asText("default"),
+                "chart", build.path("helmChart").asText("./deploy/helm"),
+                "imageTag", build.path("ci").path("imageTag").asText(),
+                "callbackUrl", System.getenv().getOrDefault("PLATFORM_CALLBACK_BASE_URL", "http://localhost:8080")
+                        + "/api/cicd/builds/" + build.path("id").asText() + "/events");
+        append(build, "cd-trigger", "INFO", "deploy-server 请求入参 " + payload);
+        try {
+            DeployServerClient.Result result = deploy.deploy(payload);
+            append(build, "cd-trigger", "INFO", "deploy-server 响应出参 HTTP " + result.status() + "，Body=" + result.body());
+            build.put("status", "CD_RUNNING");
+            build.with("cd").put("status", "RUNNING").put("responseStatus", result.status()).put("responseBody", result.body());
+        } catch (Exception error) {
+            build.put("status", "FAILED").put("failure", error.getMessage());
+            append(build, "cd-trigger", "ERROR", "deploy-server 调用失败 " + error.getMessage());
+        }
+        save(build);
+    }
+
+    private void save(ObjectNode build) {
+        records.upsert(new PlatformRecord("builds", build.path("id").asText(), build.toString()));
+    }
+
+    private void append(ObjectNode build, String step, String level, String message) {
+        build.withArray("logs").addObject().put("time", Instant.now().toString()).put("level", level)
+                .put("stepId", step).put("message", message);
+        build.put("updatedAt", Instant.now().toString());
+    }
 }

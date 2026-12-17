@@ -17,7 +17,8 @@ services:
       context: ./backend
       dockerfile: deploy-server/Dockerfile
     environment:
-      PLATFORM_TOKEN: ${PLATFORM_TOKEN:-local-platform-token}
+      DEPLOY_SERVER_TOKEN: ${DEPLOY_SERVER_TOKEN:-}
+      PLATFORM_CALLBACK_TOKEN: ${PLATFORM_CALLBACK_TOKEN:-}
       HELM_BINARY: ${HELM_BINARY:-helm}
     ports: ["127.0.0.1:8091:8091"]
     volumes:

@@ -10,10 +10,10 @@ import java.io.*;import java.time.*;import java.util.*;import java.util.concurre
 @Service
 public class HelmDeploymentService {
  private final RestClient http; private final String token; private final String helm; private final ObjectMapper json;
- public HelmDeploymentService(RestClient.Builder b,ObjectMapper j,@Value("${deploy.platform-token:${PLATFORM_TOKEN:}}")String t,@Value("${deploy.helm-binary:helm}")String h){http=b.build();json=j;token=t;helm=h;}
+ public HelmDeploymentService(RestClient.Builder b,ObjectMapper j,@Value("${deploy.platform-token:${PLATFORM_CALLBACK_TOKEN:}}")String t,@Value("${deploy.helm-binary:helm}")String h){http=b.build();json=j;token=t;helm=h;}
  public void deploy(DeployRequest r){CompletableFuture.runAsync(()->run(r,false));}
  public void rollback(DeployRequest r){CompletableFuture.runAsync(()->run(r,true));}
- private void run(DeployRequest r,boolean rollback){long start=System.currentTimeMillis();String step=rollback?"helm-rollback":"helm-upgrade";Map<String,Object> req=Map.of("buildId",r.buildId(),"releaseName",r.releaseName(),"namespace",r.namespace(),"chart",r.chart(),"imageTag",r.imageTag());
+ private void run(DeployRequest r,boolean rollback){long start=System.currentTimeMillis();String step=rollback?"helm-rollback":"helm-upgrade";Map<String,Object> req=Map.of("systemId",r.systemId()==null?"":r.systemId(),"appId",r.appId(),"buildId",r.buildId(),"releaseName",r.releaseName(),"namespace",r.namespace(),"chart",r.chart(),"imageTag",r.imageTag());
   emit(r,new DeployEvent(UUID.randomUUID().toString(),"INFO",step,"Helm 请求入参："+req,"RUNNING",Instant.now().toString(),null,null,req,null));
   try{List<String> cmd=rollback?List.of(helm,"rollback",r.releaseName(),"--namespace",r.namespace(),"--wait","--timeout","5m"):List.of(helm,"upgrade","--install",r.releaseName(),r.chart(),"--namespace",r.namespace(),"--create-namespace","--wait","--timeout","5m","--set","image.tag="+r.imageTag());
    Process p=new ProcessBuilder(cmd).redirectErrorStream(true).start();String out=read(p.getInputStream());int code=p.waitFor();long ms=System.currentTimeMillis()-start;Map<String,Object> response=Map.of("exitCode",code,"output",out);

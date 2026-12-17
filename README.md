@@ -15,19 +15,21 @@ workflow/                         兼容旧分发路径，内容与 skills/build
 
 ## CI/CD 链路
 
-1. Agent 调用 `start` 创建构建记录，在本地完成代码生成、自检和 Gitee 推送。
-2. Agent 调用 `deploy`，AI 中台向 Jenkins 发起远程构建请求。
-3. 新建静态前端应用时，Skill 默认使用根目录 Dockerfile 将页面产物和后端打入同一镜像。Jenkins 请求固定使用 `http://124.222.172.18:8080/job/common-ci/build?token=yanghuan`，JSON 参数为 `GIT_URL`、`GIT_BRANCH`、`APP_NAME`、`IMAGE_TAG`。
-4. AI 中台定时查询 Jenkins queue/build 状态。CI 成功后自动调用 deploy-server。
+1. Agent 为前端和后端分别创建独立 Git 仓库，各自调用 `start --system-id <系统标识> --component frontend|backend` 登记应用和构建记录，完成代码生成、自检和 Gitee 推送。
+2. Agent 对两个仓库各自调用 `deploy`，AI 中台分别向 Jenkins 发起远程构建请求，各自追踪 `buildId`、commit、镜像和 Helm release。
+3. 每个仓库使用自己的根目录 Dockerfile、依赖文件和 Helm chart。Jenkins JSON 参数为 `GIT_URL`、`GIT_BRANCH`、`GIT_COMMIT`、`APP_NAME`、`IMAGE_TAG`，其中 `APP_NAME` 分别为 `<系统标识>-frontend` 和 `<系统标识>-backend`。
+4. Jenkins 公共任务按 `GIT_COMMIT` 检出指定提交，并执行项目构建与检查。AI 中台查询 Jenkins queue/build 状态，从 Git SCM `lastBuiltRevision.SHA1` 核验实际构建的 commit。CI 成功且提交匹配后自动调用 deploy-server。
 5. deploy-server 执行 `helm upgrade --install`，回传命令入参、出参、退出码、耗时和健康检查结果。失败时按当前状态自动重试，最多 3 次。
-6. CD 健康检查通过后，AI 中台发布网关路由并把构建置为 `PUBLISHED`。
-7. Agent 用 `wait` 每 10 秒查询 `/api/platform/builds`，只有 CI、CD 和网关都成功时才向用户报告发布成功。
+6. CD 健康检查通过后，AI 中台分别发布路由并把对应构建置为 `PUBLISHED`。页面使用 `/<系统标识>/`，API 使用 `/<系统标识>/api/`。后端路由优先，剥离系统前缀后保留 `/api/`。
+7. Agent 用 `wait` 每 10 秒查询 `/api/platform/builds/<buildId>`，只有 CI、CD 和网关都成功时才向用户报告发布成功。
 
 每次外部接口调用都会写入构建日志。日志保留时间、阶段、请求入参、HTTP 状态、响应体、命令输出、退出码和异常，凭证字段会脱敏。
 
+构建归属采用 `systemId + appId`，每次构建分配独立 `buildId`。中台校验登记应用、构建、仓库与 CI 请求的一致性，部署请求传递系统和应用标识，回调按构建记录关联归属。应用与构建列表支持 `?systemId=<系统>&appId=<应用>` 筛选，控制台提供对应筛选和前后端应用登记。`appId` 采用 `<systemId>-frontend` 或 `<systemId>-backend` 的全局唯一命名。
+
 ## 本地启动
 
-先准备 Node.js 20+、JDK 21、Maven 3.9+、PostgreSQL 和 Helm。设置 `PLATFORM_TOKEN`、`JENKINS_URL`、`JENKINS_TOKEN`、`DEPLOY_SERVER_URL` 后启动平台 API、deploy-server、网关和前端。默认端口为平台 API `8080`、deploy-server `8091`、网关 `8081`、前端 `5173`。
+先准备 Node.js 20+、JDK 21、Maven 3.9+、PostgreSQL 和 Helm。分别设置不同的 `PLATFORM_TOKEN`、`PLATFORM_CALLBACK_TOKEN`、`DEPLOY_SERVER_TOKEN`，再设置 `JENKINS_URL`、`JENKINS_TOKEN`、`DEPLOY_SERVER_URL` 后启动平台 API、deploy-server、网关和前端。Agent 环境仅配置 `PLATFORM_TOKEN`。平台 API 与 deploy-server 使用 `DEPLOY_SERVER_TOKEN` 调用部署，deploy-server 使用 `PLATFORM_CALLBACK_TOKEN` 向平台回调。回调凭据与 Agent 凭据相同时平台会拒绝回调。默认端口为平台 API `8080`、deploy-server `8091`、网关 `8081`、前端 `5173`。
 
 ```bash
 cd frontend && npm install && npm run dev
@@ -35,17 +37,39 @@ cd backend && mvn -pl platform-api spring-boot:run
 cd backend && mvn -pl deploy-server spring-boot:run
 ```
 
-在 `backend/` 运行 `mvn test` 可执行平台的 Helm 回调回归测试，覆盖回调重放、发布失败时保留现有路由和发布成功后更新应用版本。
+在 `backend/` 运行 `mvn test` 可执行平台回归测试，覆盖系统与应用归属校验、查询筛选、身份更新保护、独立部署入参、回调重放和路由发布。
 
 ## 分发 Skill
 
-将 `skills/build-system/` 目录整体提供给用户的 LLM。首次登记时脚本会将 `appId` 写入应用仓库根目录的 `.aoker/app.json`，随代码提交。维护时在该仓库运行 `start --existing`，复用应用标识并创建本次的 `buildId`。用户完成代码推送后，使用：
+将 `skills/build-system/` 目录整体提供给用户的 LLM。首次登记时脚本会将 `appId`、共同的 `systemId` 和当前仓库的 `component` 写入各自根目录的 `.aoker/app.json`，随代码提交。前后端的应用标识分别为 `<systemId>-frontend`、`<systemId>-backend`。维护时在对应仓库运行 `start --existing`，创建该组件的新构建。每个仓库提交代码并保持工作区干净后，分别执行实际自检、推送同一 commit、上报阶段与 TODO，再提交构建。以下命令在应用仓库根目录执行。
 
 ```bash
-python scripts/platform_workflow.py deploy --build-id "$BUILD_ID" \
+WORKFLOW=.trae/skills/system-build/scripts/platform_workflow.py
+python "$WORKFLOW" check --build-id "$BUILD_ID" -- npm run build
+# 按仓库技术栈选择检查命令，完成推送及阶段、TODO 上报后执行部署
+python "$WORKFLOW" deploy --build-id "$BUILD_ID" \
   --repository-url "$GIT_URL" --branch "$GIT_BRANCH" \
   --commit "$COMMIT_SHA" --image-tag "$IMAGE_TAG"
-python scripts/platform_workflow.py wait --build-id "$BUILD_ID" --interval-seconds 10
+python "$WORKFLOW" wait --build-id "$BUILD_ID" --interval-seconds 10
 ```
 
-`workflow/` 保留为兼容路径。用户不需要直接访问 Jenkins、Helm、Kubernetes 或 deploy-server。
+`workflow/` 保留为兼容路径。旧版单仓库绑定仍可使用，使用新版脚本创建的构建通过 deploy 和 wait 完成发布。初次交付完整系统需前后端各自 CI、CD、网关发布成功并完成联调。
+
+
+## 压缩上下文与新会话
+
+`start` 会在前后端仓库分别安装 `AGENTS.md`、`.trae/rules/aoker.md`、完整的 `.trae/skills/system-build/`、`.trae/hooks.json` 和 `.aoker/policy.json`。规则文件、Skill、Hook 和应用绑定随 Git 提交。安装过程保留原有 AGENTS 内容和其他 Hook，可重复执行。会话数据位于已忽略的 `.aoker/local/`。
+
+Trae 中启用项目 Hook 并将项目目录设为可信。项目规则设置 `alwaysApply: true`，会在后续项目对话中引导加载 Skill。Hook 在新会话、每轮输入和每次工具调用前后重新注入规则及中台状态。使用 AGENTS 导入时需开启 Trae 对应设置。现有应用仓库可通过分发包补装。
+
+```bash
+python /path/to/skills/build-system/scripts/platform_workflow.py install --project-dir /path/to/application
+cd /path/to/application
+python .trae/skills/system-build/scripts/platform_workflow.py resume --project-dir .
+```
+
+`resume` 从中台核验应用身份、仓库和分支，恢复构建、阶段、TODO 与 CI/CD 状态。传入 Hook 注入的 `--session-id` 可在同一仓库保存不同对话的任务关联。当前分支有多个活动构建时，通过 `--build-id` 选择当前任务。用户要求完成发布时附加 `--delivery-required`，Stop Hook 在构建执行中要求继续，最多阻断三次。用户暂停或调整任务范围时通过 `--delivery-optional` 更新完成条件。
+
+平台记录 `skillVersion` 和 `workflowPolicyVersion`。CI 入口独立检查必需阶段、TODO、与提交绑定的命令检查结果，提交后的源码信息及流水线状态受服务端保护。发布需要可信部署回调与成功的健康检查。客户端上报的本地检查供流程核验，CI 构建结果及实际 commit 由平台直接查询 Jenkins 获取。
+
+Trae 适配依据其官方规则、Skill 与 Hook 配置文档，实际行为还取决于客户端版本、目录信任和 Hook 设置。可运行 `python -m unittest discover -s skills/build-system/tests -v` 验证安装、会话恢复、逐次注入、发布停止条件与检查命令行为。

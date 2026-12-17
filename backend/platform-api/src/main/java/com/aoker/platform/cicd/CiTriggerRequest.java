@@ -6,4 +6,6 @@ public record CiTriggerRequest(
         @NotBlank String gitUrl,
         @NotBlank String gitBranch,
         @NotBlank String appName,
-        @NotBlank String imageTag) {}
+        @NotBlank String imageTag,
+        String systemId,
+        String appId) {}

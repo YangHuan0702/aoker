@@ -1,20 +1,71 @@
 ---
 name: system-build
-description: 新建、维护和发布 AI 中台内部应用。根据项目保存的 appId 识别已有应用，支持修复问题、迭代功能并通过 Jenkins 和 Helm 发布新版本。
+description: 新建、维护和发布 AI 中台内部应用。为前后端生成独立 Git 仓库，分别提交构建，通过 Jenkins、Helm 和网关发布，并根据仓库绑定维护已有应用。
 ---
 
 # 内部应用构建、维护与发布
 
-本 Skill 与 `scripts/platform_workflow.py` 一起交给用户的 LLM。用户电脑上的 Agent 负责需求澄清、生成代码、自检、提交并推送 Gitee，然后把构建记录交给 AI 中台。CI、CD、Helm 发布、网关切换、失败重试和完整日志由 AI 中台及 deploy-server 自动完成。
+本 Skill 与 `scripts/platform_workflow.py` 一起交给用户的 LLM。Agent 负责需求梳理、生成代码、自检、推送 Gitee、上报日志及轮询。AI 中台接收每个仓库的构建请求，调用 Jenkins CI 和 deploy-server Helm CD，在健康检查通过后发布网关路由。
 
-## 交互边界
+## 项目规则与会话恢复
 
-1. 在用户的应用项目中执行 `start`，按下文识别应用。每次独立变更创建新的 `buildId`，同一次构建的上报、发布和轮询沿用该 ID。
-2. 按实际工作上报阶段、TODO 和日志。每条日志必须包含阶段、时间、结果和必要的命令摘要。
-3. 完成自检后，将项目绑定文件 `.aoker/app.json` 与代码一起提交并推送 Gitee。只有推送成功并拿到真实 commit SHA 后才能进入下一步。
-4. Agent 最后调用 `deploy`，只把仓库地址、分支、应用名和镜像 tag 交给 AI 中台。Agent 不直接调用 Jenkins、Helm、Kubernetes 或网关接口，也不在本地执行 CD。
-5. `deploy` 返回后反复调用 `wait`。每次轮询都读取同一个 `buildId` 的状态和新增日志。构建完成、CD 成功且网关发布完成时，才向用户报告系统发布成功。失败时报告失败阶段和中台日志中的错误。
-6. 中台必须记录每次外部接口调用的完整入参、HTTP 状态、响应头中的关键标识、响应体和异常。令牌、密码和私钥必须脱敏后记录。
+`start` 自动为当前仓库安装以下文件，前后端仓库分别随代码提交。已有仓库可执行 `install --project-dir <仓库>` 安装或更新。
+
+```text
+AGENTS.md                                      保留原文并维护 Aoker 区块
+.trae/rules/aoker.md                            alwaysApply 项目规则
+.trae/skills/system-build/SKILL.md               仓库内完整 Skill
+.trae/skills/system-build/scripts/               上报脚本与 Hook 适配器
+.trae/hooks.json                                合并项目已有 Hook
+.aoker/app.json                                 系统与组件绑定
+.aoker/policy.json                              API 地址与工作流版本
+.aoker/local/                                   已忽略的会话状态和工具执行观察
+```
+
+在 Trae 中将项目设为可信目录并启用项目 Hook。复用 `AGENTS.md` 时开启“将 AGENTS.md 包含在上下文中”。用户在新对话中直接提出项目任务即可由始终生效的规则引导加载本 Skill。Hook 在 SessionStart、UserPromptSubmit、PreToolUse、PostToolUse 中重新注入规则、会话标识和中台状态，覆盖同一轮执行期间压缩上下文后继续调用工具的情况。其他 Harness 通过其项目规则入口加载 `AGENTS.md`，并在恢复任务时执行下面的命令。
+
+```bash
+python .trae/skills/system-build/scripts/platform_workflow.py resume --project-dir .
+```
+
+Hook 提供 `sessionId` 时，给 `start`、`resume` 传入 `--session-id <sessionId>`。`resume` 校验本地绑定、Git origin、当前分支和中台登记，恢复对应构建的阶段、TODO、CI/CD 状态与错误。新会话在当前分支只有一个活动构建时自动关联，存在多个时根据当前任务指定 `--build-id`。本地会话文件中的 buildId 每次都向中台核验。查询完整历史使用对应的 buildId。
+
+用户明确要求当前任务完成发布时，使用 `resume --session-id <sessionId> --build-id <buildId> --delivery-required`，或在 `start` 时传入相同会话与完成条件。Stop Hook 对仍在执行的发布任务要求继续处理，最多阻断 3 次。构建失败时报告实际错误和阻塞原因。用户暂停发布或缩小任务范围时执行 `resume --session-id <sessionId> --delivery-optional`。PostToolUse 仅在本地保存工具名称、调用 ID、时间和可获取的退出码，阶段与 TODO 根据实际工作结果上报。
+
+环境中配置 `PLATFORM_TOKEN`，仓库内的连接文件仅保存 API 地址与版本。新会话中的脚本会读取项目 API 配置。Skill 版本与工作流策略版本随构建上报，中台检查策略兼容性。项目规则与 Hook 的运行依赖 Harness 的支持、目录信任和启用状态，中台在提交 CI 与发布时独立执行校验。
+
+## 前后端独立仓库模板
+
+新建系统采用前后端分离。前端和后端各自拥有 Git 仓库、根目录 Dockerfile、依赖文件和部署配置，各自推送 Gitee 并向中台提交构建。生成代码时按实际技术栈完善以下结构。
+
+```text
+sales-weekly-report-frontend/      独立 Git 仓库
+  .aoker/app.json
+  AGENTS.md
+  .trae/
+  Dockerfile                     构建前端并运行静态文件服务或 SSR 服务
+  deploy/helm/                   前端镜像的部署配置
+  package.json
+  src/
+
+sales-weekly-report-backend/       独立 Git 仓库
+  .aoker/app.json
+  AGENTS.md
+  .trae/
+  Dockerfile                     构建并运行后端 API
+  deploy/helm/                   后端镜像的部署配置
+  <后端依赖文件和源码目录>
+```
+
+两个仓库共用 `systemId`，各自的 `appId` 固定为 `<systemId>-frontend` 和 `<systemId>-backend`。中台分别登记两个应用及其构建历史，每个仓库有自己的 `buildId`、commit、镜像 tag 和 Helm release。维护时从该仓库读取 `.aoker/app.json`，例如前端绑定为下面的内容。
+
+```json
+{"appId":"sales-weekly-report-frontend","systemId":"sales-weekly-report","component":"frontend"}
+```
+
+前端通过 `/<systemId>/` 访问，API 请求使用 `/<systemId>/api/`。网关剥离系统前缀，后端接收 `/api/` 路径。为前端配置相应的资源 base 路径、SPA 回退及 API base URL，前后端使用同一个网关 host。后端 API 路由优先于页面路由。自检覆盖页面、静态资源、深层链接和一个实际 API 请求。
+
+每个仓库的 Dockerfile 使用本仓库根目录作为构建上下文。Helm chart 为该仓库的 `appId` 提供端口 80 的 Service，并通过 `image.tag` 接收本次镜像版本。核对 Jenkins 的镜像仓库配置和 deploy-server 中 chart 的实际可读路径，通过 `start --helm-chart <chart 路径> --namespace <命名空间>` 上报组件部署配置。前后端分别使用各自的镜像仓库和 chart。后端先发布可供前端依赖的 API，再验证前端联调。
 
 ## 中台连接
 
@@ -25,84 +76,91 @@ export PLATFORM_PUBLIC_BASE_URL="https://ai-platform.example.internal"
 export PLATFORM_GATEWAY_HOST="apps.example.internal"
 ```
 
-## 识别项目和开始构建
+使用 Python 3.9+。`WORKFLOW` 指向已安装 Skill 的 `scripts/platform_workflow.py` 绝对路径。以下命令的目录分别指向用户的独立应用仓库。
 
-`appId` 是应用在中台登记的长期标识。项目根目录的 `.aoker/app.json` 保存这个标识，例如 `{"appId":"sales-weekly-report"}`。它随应用仓库分发，换电脑或开启新对话后仍可读取。发布状态、版本和构建历史以中台记录为准。平台令牌通过环境变量提供。
+## 首次登记与构建
 
-使用 Python 3.9+。以下命令均在**用户的应用仓库**中运行，`WORKFLOW` 指向已安装 Skill 的 `scripts/platform_workflow.py` 绝对路径。从其他目录运行 `start` 或 `deploy` 时加 `--project-dir <应用项目根目录>`。
-
-**维护已有系统**时，先检出要修改的应用及分支，执行：
+在前端仓库和后端仓库分别执行 `start`。共同传入系统标识，用 `--component` 选择当前仓库角色，脚本自动生成对应的 `appId`。
 
 ```bash
-python "$WORKFLOW" start --existing
+python "$WORKFLOW" start --project-dir ./sales-weekly-report-backend \
+  --system-id sales-weekly-report --component backend \
+  --name "销售周报后端" --owner hong.gildong --department 销售运营 \
+  --repository-url "https://gitee.com/company/sales-weekly-report-backend.git" \
+  --helm-chart /charts/sales-weekly-report-backend --branch main
+
+python "$WORKFLOW" start --project-dir ./sales-weekly-report-frontend \
+  --system-id sales-weekly-report --component frontend \
+  --name "销售周报前端" --owner hong.gildong --department 销售运营 \
+  --repository-url "https://gitee.com/company/sales-weekly-report-frontend.git" \
+  --helm-chart /charts/sales-weekly-report-frontend --branch main
 ```
 
-脚本读取项目绑定，向中台核对 `appId` 和登记仓库，沿用应用名称、负责人及部门，记录当前分支和修改前的 Git SHA，并返回新的 `buildId`。读取现有代码、测试及最近发布记录后，为本次修复或功能变更制定 TODO。已经开始的同一构建可以用原 `buildId` 继续。
+示例中的 `/charts/...` 为 deploy-server 侧路径，执行时替换为已配置的实际路径。分别保存返回的 `BACKEND_BUILD_ID` 和 `FRONTEND_BUILD_ID`。脚本在各仓库写入 `.aoker/app.json`，随本仓库的代码提交。前后端仓库地址必须分别登记。每次独立变更创建新的 `buildId`，本次上报、部署和轮询沿用对应 ID。
 
-旧仓库尚无绑定文件时，脚本用 Git `origin` 匹配中台的登记仓库，唯一匹配就自动补写。遇到多个候选、仓库未登记或本地标识与中台不符，先核对中台记录。确认已有应用后可运行 `start --existing --app-id <中台登记的标识>`。维护请求查不到记录时，保留现场并向用户确认身份。
-
-**首次新建系统**时，在应用项目目录执行：
+脚本为各仓库返回实际适用的最低阶段。前端包含 `frontend-build` 和 `frontend-deploy`，后端包含 `backend-build` 和 `backend-deploy`。LLM 按需求生成每个构建的 TODO，通过 `todo` 上报并维护 `OPEN`、`IN_PROGRESS`、`DONE` 或 `BLOCKED`。阶段开始上报 `RUNNING`，完成上报 `SUCCESS`，失败上报 `FAILED`。
 
 ```bash
-python "$WORKFLOW" start \
-  --name "销售周报查询" --app-id sales-weekly-report \
-  --owner hong.gildong --department 销售运营 \
-  --description "按区域查看每周销售汇总" \
-  --repository-url "https://gitee.com/company/sales-weekly-report.git" \
-  --branch main
+python "$WORKFLOW" todo --build-id "$FRONTEND_BUILD_ID" \
+  --todo-id report-page --message "实现周报页面并验证 API 联调" --status IN_PROGRESS
+python "$WORKFLOW" step --build-id "$FRONTEND_BUILD_ID" \
+  --step-id frontend-build --status RUNNING --message "实现前端页面与 API 联调"
+python "$WORKFLOW" log --build-id "$FRONTEND_BUILD_ID" \
+  --step-id checks --message "记录实际执行的命令、退出码和验证结果"
 ```
 
-登记成功后脚本写入 `.aoker/app.json`。保存本次返回的 `buildId`。初建和维护都继续执行下面的自检、代码推送、CI/CD 和发布验证。
-
-## 同仓库前后端的交付约定
-
-新建可编译成静态文件的前端时，默认将 `frontend/` 和 `backend/` 放在同一应用仓库。根目录 Dockerfile 以整个仓库为构建上下文，先生成前端静态资源，再将产物打入后端实际提供静态文件的位置。例如 Spring Boot 项目可在打包 JAR 前把 `dist/` 内容复制到 `src/main/resources/static/`。构建出的镜像使用同一 HTTP 端口提供页面和 API，维护前端或后端时都沿用同一个 `appId`。
-
-自检时从发布入口 `/<appId>/` 验证页面、静态资源和一个实际 API 请求。网关转发时会剥离应用前缀，浏览器请求应保留此前缀。交付时核对 Jenkins 任务使用的构建上下文、镜像仓库和 tag，并确认 deploy-server 能读取对应 chart，chart 提供名为 `appId`、端口为 80 的 Service。
-
-维护已有项目时保留经过验证的打包方式。若前端需要独立服务进程（例如服务端渲染），或双方要求独立发版，先核对 Jenkins 和 chart 对各镜像的构建、版本和服务路由支持。当前平台接口传一个 `IMAGE_TAG`，分别指定前后端版本需要扩展这套接口。
-
-## 开发和上报
-
-创建真实 TODO 后逐项更新 `OPEN`、`IN_PROGRESS`、`DONE` 或 `BLOCKED`。阶段开始使用 `RUNNING`，结束使用 `SUCCESS`，失败使用 `FAILED`。每次命令、自检结果、提交 SHA 和推送结果追加 `log`，不覆盖原始错误。
+每条日志包含阶段、时间、结果和必要的命令摘要，凭据及用户数据按需脱敏。完成代码变更并提交，保持工作区干净，再使用 `check` 运行实际自检。它自动维护 checks 阶段，记录完整 commit、命令、退出码和时间，并验证执行期间源码一致。命令参数中使用环境变量或凭据存储引用敏感数据。
 
 ```bash
-python "$WORKFLOW" step --build-id "$BUILD_ID" --step-id checks --status RUNNING --message "运行前端生产构建、后端测试和健康检查"
-python "$WORKFLOW" log --build-id "$BUILD_ID" --step-id checks --message "npm run build 通过；mvn test 通过；GET /healthz 返回 200"
-python "$WORKFLOW" step --build-id "$BUILD_ID" --step-id checks --status SUCCESS --message "自检完成"
-python "$WORKFLOW" step --build-id "$BUILD_ID" --step-id gitee-push --status SUCCESS --message "已推送 branch=main commit=<完整 SHA>"
+python "$WORKFLOW" check --project-dir ./sales-weekly-report-frontend \
+  --build-id "$FRONTEND_BUILD_ID" -- npm run build
 ```
 
-不要把未推送的本地 commit、猜测的地址或浮动分支当作交付结果。日志中禁止写入令牌、密码、私钥和用户数据。
+后端按实际技术栈执行相应自检命令。命令失败或执行期间源码变化时，本次构建记录为失败，修复后创建新构建。自检成功后推送同一个 commit，完成全部 AI 阶段和 TODO，再将 `gitee-push` 标记为 `SUCCESS`。源码提交发生变化时重新运行 `check`。
 
-## 触发 CI 和自动 CD
-
-代码推送后执行：
+## 分别提交 CI/CD
 
 ```bash
-python "$WORKFLOW" deploy --build-id "$BUILD_ID" \
-  --repository-url "$GIT_URL" --branch "$GIT_BRANCH" \
-  --commit "$COMMIT_SHA" --image-tag "$IMAGE_TAG"
+python "$WORKFLOW" deploy --project-dir ./sales-weekly-report-backend \
+  --build-id "$BACKEND_BUILD_ID" \
+  --repository-url "$BACKEND_GIT_URL" --branch "$BACKEND_BRANCH" \
+  --commit "$BACKEND_COMMIT_SHA" --image-tag "$BACKEND_IMAGE_TAG"
+python "$WORKFLOW" wait --build-id "$BACKEND_BUILD_ID" --interval-seconds 10
+
+python "$WORKFLOW" deploy --project-dir ./sales-weekly-report-frontend \
+  --build-id "$FRONTEND_BUILD_ID" \
+  --repository-url "$FRONTEND_GIT_URL" --branch "$FRONTEND_BRANCH" \
+  --commit "$FRONTEND_COMMIT_SHA" --image-tag "$FRONTEND_IMAGE_TAG"
+python "$WORKFLOW" wait --build-id "$FRONTEND_BUILD_ID" --interval-seconds 10
 ```
 
-AI 中台会调用 Jenkins Pipeline 远程构建接口：
+中台以 `systemId + appId` 确定组件归属，`buildId` 标识该组件的一次构建。创建构建时服务端从应用登记补全系统与组件，并校验仓库。构建身份在创建后固定，重复 ID 返回 HTTP 409。查询可使用 `GET /api/platform/builds?systemId=<系统>&appId=<应用>`，应用列表支持相同筛选参数。`GET /api/platform/builds/<buildId>` 获取单次构建，也支持这两个参数校验归属。
 
-```text
-POST http://124.222.172.18:8080/job/common-ci/build?token=yanghuan
-参数 JSON：
-{"GIT_URL":"仓库地址","GIT_BRANCH":"分支","APP_NAME":"应用名称","IMAGE_TAG":"整套系统的镜像 tag"}
-```
+脚本在 CI 请求中携带 `systemId` 和 `appId`，中台核对构建、应用、仓库和组件镜像名，部署请求继续携带这组标识。中台独立验证最低 AI 阶段、所有 TODO、完整 commit 及与该 commit 绑定的成功自检记录。流水线阶段、CI/CD 字段和发布结果由服务端维护，提交后保留日志追加能力。回调通过 buildId 读取对应归属，校验 CI 核验结果及健康检查事件。
 
-中台保存 Jenkins 请求入参和响应出参，记录 queue URL、build URL、构建编号和每次状态查询。Jenkins CI 成功后，中台自动调用 deploy-server。deploy-server 对这个单镜像 Helm release 执行发布或回滚，并把每条命令、退出码、耗时、健康检查结果和错误输出回传到同一个 `buildId`。健康检查通过后中台再发布网关路由。CI、CD、网关或回调失败时，中台根据当前状态重试，重试不会覆盖历史日志。
+每次 `deploy` 都通过中台向 Jenkins 提交当前仓库的 `GIT_URL`、`GIT_BRANCH`、`GIT_COMMIT`、`APP_NAME`、`IMAGE_TAG`。`APP_NAME` 使用当前仓库的 `appId`，前后端独立命名。Agent 通过中台接口完成发布，CI、CD 和网关操作由服务端执行。
 
-## 轮询和最终交付
+中台保存每个构建的 Jenkins 请求和响应、queue URL、build URL、构建编号及查询日志。Jenkins 公共任务需按 GIT_COMMIT 检出指定提交，并在标准构建 JSON 中保留 Git SCM 的 lastBuiltRevision.SHA1。中台核验 CI 成功且实际 SCM commit 与本次提交匹配后自动调用 deploy-server，使用当前 `appId` 作为 Helm release 和 Service 名。deploy-server 回传命令、退出码、耗时、健康检查结果和错误输出。CD 失败时中台最多自动重试 3 次。
+
+两个组件健康检查通过后，分别发布以下路由。
+
+| 组件 | 网关路径 | Service | 优先级 order | StripPrefix |
+| --- | --- | --- | --- | --- |
+| 前端 | `/<systemId>/**` | `<systemId>-frontend` | 10 | 1 |
+| 后端 | `/<systemId>/api/**` | `<systemId>-backend` | 5 | 1 |
+
+`wait` 每 10 秒读取对应构建状态和新增日志。每个组件状态为 `PUBLISHED`，且 `ci.status=SUCCESS`、`cd.status=SUCCESS`、`gateway-publish=SUCCESS` 后，该组件完成发布。初次交付完整系统时验证两个构建都成功，并从统一页面入口实际联调。最终提供系统标识、前后端各自的仓库、appId、buildId、分支、commit、镜像 tag，以及页面和 API 入口。失败时给出对应组件、失败阶段和中台日志中的错误。
+
+## 维护已有系统
+
+在要修改的仓库中执行下面的命令，脚本读取绑定并向中台核对应用与仓库，复用系统标识和组件角色，记录基线 commit，创建新的 `buildId`。
 
 ```bash
-python "$WORKFLOW" wait --build-id "$BUILD_ID" --timeout-seconds 1800 --interval-seconds 10
+python "$WORKFLOW" start --existing --project-dir ./sales-weekly-report-frontend
 ```
 
-Agent 按固定间隔调用 `/api/platform/builds` 获取构建记录，打印新增日志并继续轮询。只有状态为 `PUBLISHED`，且 `ci.status=SUCCESS`、`cd.status=SUCCESS`、`gateway-publish=SUCCESS` 时才向用户说发布成功。最终回复提供真实的 Gitee 仓库、commit、部署分支、镜像 tag、网关入口、应用 `appId` 和本次 `buildId`。失败时说明失败阶段、重试次数和仍需处理的事项。
+按实际受影响的仓库执行开发、自检、推送、`deploy` 和 `wait`。涉及 API 契约变更时同时验证两个仓库及其版本兼容性。
 
-## 回滚
+旧仓库缺少绑定时，脚本用 Git origin 匹配中台登记，唯一匹配后补写绑定。可通过 `start --existing --app-id <中台登记标识>` 恢复已核实的绑定。旧版单仓库绑定继续支持，使用新版脚本创建的构建通过 deploy 和 wait 完成发布。把已有系统迁移为独立仓库时，为前后端分别登记组件应用，完成两边构建和入口验证后交付新入口。
 
-回滚由 AI 中台调用 deploy-server 的 Helm rollback 接口完成。Agent 不直接执行 Helm。回滚必须创建新的构建记录，记录目标 release、回滚原因、原版本和验证结果。
+回滚通过 AI 中台调用 deploy-server 的 Helm rollback，创建新的构建记录并注明系统、组件、目标 release、原因、原版本和验证结果。

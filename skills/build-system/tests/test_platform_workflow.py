@@ -4,14 +4,18 @@ import importlib.util
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
+
 spec = importlib.util.spec_from_file_location("workflow", Path(__file__).parents[1] / "scripts/platform_workflow.py")
 workflow = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(workflow)
+import project_guard
 
 
 class WorkflowChecks(unittest.TestCase):
@@ -33,6 +37,15 @@ class WorkflowChecks(unittest.TestCase):
 
     def request(self, method, path, body=None):
         if method == "GET":
+            if path.startswith("/api/platform/apps/"):
+                return copy.deepcopy(self.app)
+            if path.startswith("/api/platform/builds/"):
+                build_id = workflow.urllib.parse.unquote(path.rsplit("/", 1)[1])
+                return copy.deepcopy(next(build for build in self.builds if build["id"] == build_id))
+            if path.startswith("/api/platform/builds?"):
+                scope = workflow.urllib.parse.parse_qs(workflow.urllib.parse.urlsplit(path).query)
+                return copy.deepcopy([build for build in self.builds
+                                      if all(build.get(key) == values[0] for key, values in scope.items())])
             return copy.deepcopy([self.app] if path.endswith("apps") else self.builds)
         self.writes.append((method, path, copy.deepcopy(body)))
         if path == "/api/platform/apps":
@@ -63,11 +76,273 @@ class WorkflowChecks(unittest.TestCase):
             if stage["phase"] == "AI":
                 stage["status"] = "SUCCESS"
         build["todos"] = [dict(id="regression", title="Regression", status="DONE")]
+        build["checksEvidence"] = {"commit": "b" * 40}
         return build
 
     def deploy(self, build, *extra):
+        build.setdefault("checksEvidence", {"commit": "b" * 40})
         self.run_command("deploy", "--build-id", build["id"], "--commit", "b" * 40, *extra)
         return next(body for method, path, body in reversed(self.writes) if path.endswith("/ci"))
+
+    def start_component(self, component="frontend", *extra):
+        self.run_command("start", "--system-id", "report", "--component", component,
+                         "--name", "Report", "--owner", "alice", "--department", "dev",
+                         "--repository-url", f"https://gitee.com/team/report-{component}.git", *extra)
+        return self.builds[-1]
+
+    def test_two_repositories_submit_separate_builds_for_one_system(self):
+        applications = []
+
+        def platform_request(method, path, body=None):
+            if method == "GET" and path.endswith("apps"):
+                return copy.deepcopy(applications)
+            if method == "POST" and path == "/api/platform/apps":
+                applications.append(copy.deepcopy(body))
+            return self.request(method, path, body)
+
+        workspace = self.project
+        submissions = []
+        with patch.object(workflow, "request", side_effect=platform_request):
+            for component in ("backend", "frontend"):
+                self.project = workspace / component
+                self.project.mkdir()
+                build = self.start_component(component)
+                for stage in build["progress"]:
+                    if stage["phase"] == "AI":
+                        stage["status"] = "SUCCESS"
+                build["todos"] = [dict(id="feature", status="DONE")]
+                submissions.append(self.deploy(build, "--image-tag", component + "-v1"))
+        self.assertEqual({"report"}, {app["systemId"] for app in applications})
+        self.assertEqual({"report-backend", "report-frontend"}, {app["id"] for app in applications})
+        self.assertEqual(2, len({build["id"] for build in self.builds}))
+        self.assertEqual(["report-backend", "report-frontend"], [item["appName"] for item in submissions])
+        self.assertEqual(["report-backend", "report-frontend"], [item["appId"] for item in submissions])
+        self.assertEqual(["report", "report"], [item["systemId"] for item in submissions])
+        self.assertEqual(["backend-v1", "frontend-v1"], [item["imageTag"] for item in submissions])
+        self.assertNotEqual(submissions[0]["gitUrl"], submissions[1]["gitUrl"])
+
+    def test_start_installs_portable_rules_skill_and_hooks(self):
+        self.start_component()
+        self.assertTrue((self.project / "AGENTS.md").is_file())
+        config = json.loads((self.project / ".trae/hooks.json").read_text())
+        self.assertEqual({"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"}, set(config["hooks"]))
+        installed = self.project / ".trae/skills/system-build/scripts/platform_workflow.py"
+        result = subprocess.run([sys.executable, str(installed), "--help"], capture_output=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        policy = json.loads((self.project / ".aoker/policy.json").read_text())
+        self.assertEqual(workflow.POLICY_VERSION, policy["workflowPolicyVersion"])
+        self.assertNotIn("token", json.dumps(policy).lower())
+
+    def test_install_preserves_existing_rules_and_mixed_hooks_idempotently(self):
+        (self.project / "AGENTS.md").write_text("# Team rules\nUse Python.\n")
+        directory = self.project / ".trae"
+        directory.mkdir()
+        hooks = {"version": 1, "hooks": {"PreToolUse": [{"matcher": "Edit", "hooks": [
+            {"command": "team-tool"}, {"command": project_guard.GUARD_COMMAND}]}]}}
+        (directory / "hooks.json").write_text(json.dumps(hooks))
+        project_guard.install_project(self.project, workflow.API)
+        first = {path.relative_to(self.project): path.read_bytes() for path in self.project.rglob("*") if path.is_file()}
+        project_guard.install_project(self.project, workflow.API)
+        second = {path.relative_to(self.project): path.read_bytes() for path in self.project.rglob("*") if path.is_file()}
+        self.assertEqual(first, second)
+        self.assertTrue((self.project / "AGENTS.md").read_text().startswith("# Team rules\nUse Python."))
+        groups = json.loads((directory / "hooks.json").read_text())["hooks"]["PreToolUse"]
+        self.assertEqual({"command": "team-tool"}, groups[0]["hooks"][0])
+        self.assertEqual("Edit", groups[0]["matcher"])
+
+    def test_install_rejects_credential_urls_before_writing_project_files(self):
+        for address in ("https://user:secret@platform.example", "https://:secret@platform.example",
+                        "https://platform.example?token=secret"):
+            with self.assertRaisesRegex(RuntimeError, "PLATFORM_API_URL"):
+                project_guard.install_project(self.project, address)
+            self.assertEqual([], list(self.project.iterdir()))
+
+    def test_new_session_recovers_unique_platform_task_without_local_hint(self):
+        build = self.start_component()
+        recovered = workflow.recover(self.project, session_id="new-chat")
+        self.assertEqual(build["id"], recovered["build"]["id"])
+        self.assertEqual([], recovered["build"]["todos"])
+        self.assertEqual([], [write for write in self.writes if write[0] == "PATCH"])
+
+    def test_sessions_keep_separate_builds_and_new_session_requires_selection(self):
+        first = self.start_component("frontend", "--session-id", "one")
+        second = self.start_component("frontend", "--session-id", "two")
+        self.assertEqual(first["id"], workflow.recover(self.project, session_id="one")["build"]["id"])
+        self.assertEqual(second["id"], workflow.recover(self.project, session_id="two")["build"]["id"])
+        with self.assertRaisesRegex(RuntimeError, "多个活动构建"):
+            workflow.recover(self.project, session_id="new")
+        selected = workflow.recover(self.project, second["id"], "new")
+        self.assertEqual(second["id"], selected["build"]["id"])
+
+    def test_recovery_revalidates_hint_against_platform_identity(self):
+        build = self.start_component("frontend", "--session-id", "one")
+        build["appId"] = "other"
+        with self.assertRaisesRegex(RuntimeError, "appId"):
+            workflow.recover(self.project, session_id="one")
+
+    def test_hook_reinjects_context_for_new_chat_and_each_tool(self):
+        build = self.start_component()
+        with patch.dict(sys.modules, {"platform_workflow": workflow}):
+            for event in ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"):
+                result = project_guard.hook({"cwd": str(self.project), "session_id": "new-chat",
+                                             "hook_event_name": event, "tool_name": "RunCommand",
+                                             "tool_input": {"command": "secret-value"},
+                                             "tool_response": {"exitCode": 0, "output": "secret-value"}})
+                context = result["hookSpecificOutput"]["additionalContext"]
+                self.assertEqual(event, result["hookSpecificOutput"]["hookEventName"])
+                self.assertIn(build["id"], context)
+                self.assertIn("SKILL.md", context)
+                self.assertNotIn("secret-value", context)
+        state = project_guard.read_json(project_guard.state_path(self.project, "new-chat", "main"))
+        self.assertEqual("RunCommand", state["lastTool"]["toolName"])
+        self.assertNotIn("secret-value", json.dumps(state))
+
+    def test_stop_hook_applies_only_to_explicit_delivery_and_accepts_verified_publication(self):
+        build = self.start_component("frontend", "--session-id", "delivery", "--delivery-required")
+        payload = dict(cwd=str(self.project), session_id="delivery", hook_event_name="Stop")
+        with patch.dict(sys.modules, {"platform_workflow": workflow}):
+            self.assertEqual("block", project_guard.hook(payload)["decision"])
+            workflow.recover(self.project, build["id"], "delivery", False)
+            self.assertEqual({}, project_guard.hook(payload))
+            workflow.recover(self.project, build["id"], "delivery", True)
+            build.update(status="PUBLISHED", ci={"status": "SUCCESS"}, cd={"status": "SUCCESS"})
+            next(stage for stage in build["progress"] if stage["id"] == "gateway-publish")["status"] = "SUCCESS"
+            self.assertEqual({}, project_guard.hook(payload))
+
+    def test_deploy_rejects_evidence_for_another_commit(self):
+        build = self.ready()
+        build["checksEvidence"] = {"commit": "c" * 40}
+        with self.assertRaisesRegex(RuntimeError, "自检记录"):
+            self.deploy(build)
+        self.assertFalse(any(path.endswith("/ci") for _, path, _ in self.writes))
+
+    def test_check_records_real_exit_code_and_committed_revision(self):
+        subprocess.run(["git", "init", "-q", "-b", "feature/csv", str(self.project)], check=True)
+        build = self.ready()
+        subprocess.run(["git", "-C", str(self.project), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.project), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit", "-qm", "initial"], check=True)
+        self.run_command("check", "--project-dir", str(self.project), "--build-id", build["id"],
+                         "--", sys.executable, "-c", "print('checked')")
+        saved = self.builds[-1]
+        self.assertEqual(0, saved["checksEvidence"]["exitCode"])
+        self.assertEqual(workflow.git_value(self.project, "rev-parse", "HEAD"), saved["checksEvidence"]["commit"])
+        self.assertTrue(saved["checksEvidence"]["cleanWorktree"])
+        with self.assertRaisesRegex(RuntimeError, "自检失败"):
+            self.run_command("check", "--project-dir", str(self.project), "--build-id", build["id"],
+                             "--", sys.executable, "-c", "raise SystemExit(7)")
+        self.assertEqual(7, self.builds[-1]["checksEvidence"]["exitCode"])
+        self.assertEqual("FAILED", self.builds[-1]["status"])
+
+    def test_delivery_requires_an_existing_task(self):
+        build = self.start_component()
+        build["status"] = "PUBLISHED"
+        with self.assertRaisesRegex(RuntimeError, "没有可绑定的构建"):
+            workflow.recover(self.project, session_id="empty-chat", delivery_required=True)
+
+    def test_check_rejects_dirty_source_and_detects_changes_during_command(self):
+        subprocess.run(["git", "init", "-q", "-b", "feature/csv", str(self.project)], check=True)
+        build = self.ready()
+        source = self.project / "app.txt"
+        source.write_text("committed")
+        subprocess.run(["git", "-C", str(self.project), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.project), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit", "-qm", "initial"], check=True)
+        source.write_text("dirty")
+        with self.assertRaisesRegex(RuntimeError, "提交工作区"):
+            self.run_command("check", "--project-dir", str(self.project), "--build-id", build["id"],
+                             "--", sys.executable, "-c", "pass")
+        source.write_text("committed")
+        with self.assertRaisesRegex(RuntimeError, "源码发生变化"):
+            self.run_command("check", "--project-dir", str(self.project), "--build-id", build["id"],
+                             "--", sys.executable, "-c", "from pathlib import Path; Path('app.txt').write_text('changed')")
+        evidence = self.builds[-1]["checksEvidence"]
+        self.assertEqual(0, evidence["exitCode"])
+        self.assertFalse(evidence["cleanWorktree"])
+        self.assertEqual("FAILED", self.builds[-1]["status"])
+
+    def test_check_preserves_task_updates_during_command(self):
+        subprocess.run(["git", "init", "-q", "-b", "feature/csv", str(self.project)], check=True)
+        build = self.ready()
+        subprocess.run(["git", "-C", str(self.project), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.project), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit", "-qm", "initial"], check=True)
+        run = subprocess.run
+
+        def execute(command, *args, **kwargs):
+            if command[0] == sys.executable:
+                self.builds[-1]["todos"].append(dict(id="concurrent", title="Concurrent task", status="DONE"))
+            return run(command, *args, **kwargs)
+
+        with patch.object(workflow.subprocess, "run", side_effect=execute):
+            self.run_command("check", "--project-dir", str(self.project), "--build-id", build["id"],
+                             "--", sys.executable, "-c", "pass")
+        self.assertIn("concurrent", [todo["id"] for todo in self.builds[-1]["todos"]])
+
+    def test_build_history_is_scoped_by_system_and_app(self):
+        with patch.object(workflow, "request", side_effect=self.request) as api:
+            self.start_component()
+        api.assert_any_call("GET", "/api/platform/builds?appId=report-frontend&systemId=report")
+
+    def test_component_binding_and_stages_survive_maintenance(self):
+        for component in ("frontend", "backend"):
+            with self.subTest(component=component):
+                if self.binding.exists():
+                    self.binding.unlink()
+                build = self.start_component(component)
+                self.assertEqual({"appId": f"report-{component}", "systemId": "report",
+                                  "component": component}, json.loads(self.binding.read_text()))
+                stages = {stage["id"] for stage in build["progress"]}
+                self.assertIn(f"{component}-build", stages)
+                self.assertIn(f"{component}-deploy", stages)
+                other = "backend" if component == "frontend" else "frontend"
+                self.assertNotIn(f"{other}-build", stages)
+                self.run_command("start", "--existing")
+                self.assertEqual("report", self.builds[-1]["systemId"])
+                self.assertEqual(component, self.builds[-1]["component"])
+                self.assertEqual("maintenance", self.builds[-1]["buildType"])
+
+    def test_component_deploy_uses_independent_image_name(self):
+        build = self.start_component()
+        for stage in build["progress"]:
+            if stage["phase"] == "AI":
+                stage["status"] = "SUCCESS"
+        build["todos"] = [dict(id="page", status="DONE")]
+        parameters = self.deploy(build)
+        self.assertEqual("report-frontend", parameters["appName"])
+        self.assertEqual("https://gitee.com/team/report-frontend.git", parameters["gitUrl"])
+
+    def test_component_identity_cannot_be_changed(self):
+        self.start_component()
+        count = len(self.writes)
+        with self.assertRaises(RuntimeError):
+            self.run_command("start", "--existing", "--component", "backend")
+        with self.assertRaises(RuntimeError):
+            self.run_command("start", "--existing", "--system-id", "other")
+        self.assertEqual(count, len(self.writes))
+
+    def test_components_require_different_repositories(self):
+        self.app.update(id="report-backend", systemId="report", component="backend",
+                        repositoryUrl="https://gitee.com/team/report-frontend.git")
+        with self.assertRaises(RuntimeError):
+            self.start_component()
+        self.assertEqual([], self.writes)
+        self.assertFalse(self.binding.exists())
+
+    def test_component_requires_system_and_consistent_app_id(self):
+        for extra in (("--component", "frontend"),
+                      ("--component", "frontend", "--system-id", "report", "--app-id", "wrong"),
+                      ("--component", "frontend", "--system-id", "r" * 50)):
+            with self.subTest(extra=extra), self.assertRaises(RuntimeError):
+                self.run_command("start", "--name", "Report", "--owner", "alice", "--department", "dev", *extra)
+        self.assertEqual([], self.writes)
+
+    def test_component_records_chart_namespace_and_gateway_host(self):
+        with patch.dict(workflow.os.environ, {"PLATFORM_GATEWAY_HOST": "apps.internal"}):
+            build = self.start_component("backend", "--helm-chart", "/charts/report-backend", "--namespace", "apps")
+        self.assertEqual("/charts/report-backend", build["helmChart"])
+        self.assertEqual("apps", build["namespace"])
+        self.assertEqual("apps.internal", build["gatewayHost"])
 
     def test_maintenance_preserves_active_release_and_history(self):
         before = copy.deepcopy(self.app)

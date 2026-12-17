@@ -16,9 +16,13 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from project_guard import (POLICY_VERSION, SKILL_VERSION, install_project, read_json,
+                           state_path, write_state, published)
+
 
 API = os.getenv("PLATFORM_API_URL", "http://124.222.172.18:8080").rstrip("/")
 TOKEN = os.getenv("PLATFORM_TOKEN", "")
+REQUEST_TIMEOUT = 15
 # These are the platform's minimum lifecycle stages, not a project TODO list.
 # The LLM may report additional steps and must create project-specific TODOs.
 BASELINE_STAGES = [
@@ -34,6 +38,8 @@ BASELINE_STAGES = [
 BASELINE_BY_ID = {stage["id"]: stage for stage in BASELINE_STAGES}
 MAINTENANCE_STAGE = {"id": "repository-inspect", "title": "检查已有仓库与变更影响", "phase": "AI"}
 BASELINE_BY_ID[MAINTENANCE_STAGE["id"]] = MAINTENANCE_STAGE
+FRONTEND_DEPLOY_STAGE = {"id": "frontend-deploy", "title": "部署前端应用", "phase": "PIPELINE"}
+BASELINE_BY_ID[FRONTEND_DEPLOY_STAGE["id"]] = FRONTEND_DEPLOY_STAGE
 
 
 def ensure_editable(build):
@@ -67,7 +73,7 @@ def request(method, path, body=None):
     data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
     req = urllib.request.Request(API + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=15) as response:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as response:
             raw = response.read()
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as exc:
@@ -78,11 +84,7 @@ def request(method, path, body=None):
 
 
 def get_build(build_id):
-    rows = request("GET", "/api/platform/builds")
-    for row in rows:
-        if row.get("id") == build_id:
-            return row
-    raise RuntimeError(f"找不到构建记录 {build_id}")
+    return request("GET", "/api/platform/builds/" + urllib.parse.quote(build_id, safe=""))
 
 
 def save_build(build):
@@ -110,27 +112,43 @@ def project_root(directory):
     return Path(git_value(Path.cwd(), "rev-parse", "--show-toplevel") or Path.cwd())
 
 
-def bound_app(path):
+def project_binding(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return None
+        return {}
     if not isinstance(data, dict) or not isinstance(data.get("appId"), str) or not data["appId"]:
         raise RuntimeError(f"{path} 缺少有效的 appId，请核对项目绑定")
-    return data["appId"]
+    if data.get("component") or data.get("systemId"):
+        validate_component(data.get("systemId"), data.get("component"), data["appId"])
+    return data
 
 
-def bind_app(path, app_id):
+def validate_component(system_id, component, app_id):
+    if (not isinstance(system_id, str)
+            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", system_id)
+            or component not in ("frontend", "backend")):
+        raise RuntimeError("分离仓库需同时指定有效的 --system-id 和 --component frontend|backend")
+    if app_id != f"{system_id}-{component}":
+        raise RuntimeError("分离仓库的 appId 必须为 <systemId>-<component>")
+    if len(app_id) > 53:
+        raise RuntimeError("分离仓库的 appId 长度不能超过 Helm release 的 53 字符限制")
+
+
+def bind_app(path, app_id, system_id=None, component=None):
     path.parent.mkdir(exist_ok=True)
     # Publish the complete file without overwriting a binding created by another process.
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as f:
         temp = Path(f.name)
-        json.dump({"appId": app_id}, f, ensure_ascii=False, indent=2)
+        data = {"appId": app_id}
+        if component:
+            data.update(systemId=system_id, component=component)
+        json.dump(data, f, ensure_ascii=False, indent=2)
         f.write("\n")
     try:
         os.link(temp, path)
     except FileExistsError:
-        if bound_app(path) != app_id:
+        if project_binding(path) != data:
             raise RuntimeError(f"{path} 已绑定其他应用，请核对项目目录")
     finally:
         temp.unlink()
@@ -146,7 +164,13 @@ def repository_key(url):
 def start(args):
     root = project_root(args.project_dir)
     binding = root / ".aoker" / "app.json"
-    bound_id = bound_app(binding)
+    local_binding = project_binding(binding)
+    bound_id = local_binding.get("appId")
+    system_id = args.system_id or local_binding.get("systemId")
+    component = args.component or local_binding.get("component")
+    for key, value in (("systemId", system_id), ("component", component)):
+        if local_binding.get(key) and value != local_binding[key]:
+            raise RuntimeError(f"{key} 与项目绑定不一致")
     if bound_id and args.app_id and bound_id != args.app_id:
         raise RuntimeError(f"项目已绑定 {bound_id}，与 --app-id 不一致")
     git_root = git_value(root, "rev-parse", "--show-toplevel")
@@ -161,7 +185,7 @@ def start(args):
             raise RuntimeError("请提供不含凭据和查询参数的仓库地址")
         repo = urllib.parse.urlunsplit((parsed_repo.scheme, parsed_repo.netloc.rsplit("@", 1)[-1], parsed_repo.path, "", ""))
     apps = request("GET", "/api/platform/apps")
-    app_id = bound_id or args.app_id
+    app_id = bound_id or args.app_id or (f"{system_id}-{component}" if system_id and component else None)
     if not bound_id and repo:
         matches = [a["id"] for a in apps if a.get("repositoryUrl") and
                    repository_key(a["repositoryUrl"]) == repository_key(repo)]
@@ -177,6 +201,17 @@ def start(args):
     if existing and args.app_id and not (bound_id or args.existing):
         raise RuntimeError(f"应用标识 {app_id} 已存在；请核对后使用 --existing 恢复绑定")
     registration = existing or {}
+    system_id = system_id or registration.get("systemId")
+    component = component or registration.get("component")
+    if system_id or component:
+        validate_component(system_id, component, app_id)
+        if existing and (registration.get("systemId") != system_id or registration.get("component") != component):
+            raise RuntimeError("系统标识或前后端角色与中台登记不一致")
+        for peer in apps:
+            if peer.get("systemId") != system_id or peer.get("id") == app_id:
+                continue
+            if repo and peer.get("repositoryUrl") and repository_key(repo) == repository_key(peer["repositoryUrl"]):
+                raise RuntimeError("前端和后端必须使用各自独立的 Git 仓库")
     if existing and repo and existing.get("repositoryUrl") and repository_key(repo) != repository_key(existing["repositoryUrl"]):
         raise RuntimeError("Gitee 仓库与已登记应用不一致；不能在维护流程中替换应用仓库")
     for key in ("owner", "department"):
@@ -190,7 +225,10 @@ def start(args):
     branch = args.branch or (git_value(root, "branch", "--show-current") if in_repo else "") or "main"
     base_commit = args.commit or (git_value(root, "rev-parse", "--verify", "HEAD") if existing and in_repo else "")
     build_id = args.build_id or f"build-{uuid.uuid4().hex[:12]}"
-    builds = request("GET", "/api/platform/builds")
+    build_scope = {"appId": app_id}
+    if system_id:
+        build_scope["systemId"] = system_id
+    builds = request("GET", "/api/platform/builds?" + urllib.parse.urlencode(build_scope))
     if any(item.get("id") == build_id for item in builds):
         raise RuntimeError(f"构建标识 {build_id} 已存在；每次构建必须使用新的 buildId")
     version = max([int((existing or {}).get("version", 0))] +
@@ -198,18 +236,37 @@ def start(args):
     repository_url = registration.get("repositoryUrl") or repo
     stages = [{**MAINTENANCE_STAGE} if existing and s["id"] == "repository-create" else {**s}
               for s in BASELINE_STAGES]
+    if component:
+        stages = [stage for stage in stages
+                  if stage["id"] != ("backend-build" if component == "frontend" else "frontend-build")]
+        if component == "frontend":
+            stages = [dict(FRONTEND_DEPLOY_STAGE) if stage["id"] == "backend-deploy" else stage
+                      for stage in stages]
+    identity = {"systemId": system_id, "component": component} if component else {}
+    deployment = {
+        "helmChart": args.helm_chart or registration.get("helmChart") or "./deploy/helm",
+        "namespace": args.namespace or registration.get("namespace") or "default",
+        "gatewayHost": os.getenv("PLATFORM_GATEWAY_HOST") or registration.get("gatewayHost")
+                       or f"{system_id or app_id}.apps.local",
+    }
     app = {
+        **identity,
+        **deployment,
         "id": app_id, "name": name, "owner": owner,
         "department": department, "description": args.description,
         "tier": args.tier, "status": "BUILDING", "version": 0,
         "repositoryUrl": repository_url, "frontendUrl": "", "backendUrl": "",
     }
+    installed = install_project(root, API)
     if not existing:
         request("POST", "/api/platform/apps", app)
     if not bound_id:
-        bind_app(binding, app_id)
+        bind_app(binding, app_id, system_id, component)
     build = {
+        **identity,
+        **deployment,
         "id": build_id, "appId": app_id, "appName": name,
+        "workflowPolicyVersion": POLICY_VERSION, "skillVersion": SKILL_VERSION,
         "owner": owner, "department": department,
         "status": "BUILDING", "source": "skills/build-system/SKILL.md",
         "startedAt": now(), "updatedAt": now(), "baseCommit": base_commit, "commit": "", "branch": branch,
@@ -223,9 +280,12 @@ def start(args):
     }
     add_log(build, f"开始为应用“{name}”创建{ '维护' if existing else '初始' }构建记录；分支 {branch or 'main'}，构建序号 {version}")
     request("POST", "/api/platform/builds", build)
-    print(json.dumps({"appId": app_id, "buildId": build_id, "status": "BUILDING",
+    write_state(root, args.session_id or "", branch, {"buildId": build_id, "branch": branch,
+                "deliveryRequired": args.delivery_required, "updatedAt": now()})
+    print(json.dumps({**identity, "appId": app_id, "buildId": build_id, "status": "BUILDING",
                       "buildType": build["buildType"], "bindingFile": str(binding),
                       "appStatus": registration.get("status") if existing else "BUILDING",
+                      "installedFiles": installed, "skillVersion": SKILL_VERSION,
                       "minimumStages": stages,
                       "todos": [],
                       "nextAction": "根据需求生成项目专属 TODO，并通过 todo 命令上报；这些最低阶段可扩展但不可省略"}, ensure_ascii=False))
@@ -236,6 +296,9 @@ def update_step(args):
     ensure_editable(build)
     if args.status == "SKIPPED" and (args.step_id not in ("backend-build", "frontend-build") or not args.message):
         raise RuntimeError("只有本次无需修改的前/后端构建阶段可以跳过，且必须说明原因")
+    if (build.get("component") or build.get("workflowPolicyVersion")) and (
+            BASELINE_BY_ID.get(args.step_id, {}).get("phase", args.phase) == "PIPELINE"):
+        raise RuntimeError("流水线阶段由中台更新，请使用 deploy 和 wait")
     progress = build.setdefault("progress", [])
     step = next((item for item in progress if item.get("id") == args.step_id), None)
     title = args.title or BASELINE_BY_ID.get(args.step_id, {}).get("title") or (step or {}).get("title", args.step_id)
@@ -294,7 +357,14 @@ def add_note(args):
 def deploy(args):
     root = project_root(args.project_dir)
     build = get_build(args.build_id)
-    project_id = bound_app(root / ".aoker" / "app.json")
+    local_binding = project_binding(root / ".aoker" / "app.json")
+    project_id = local_binding.get("appId")
+    for key in ("systemId", "component"):
+        if local_binding.get(key) and local_binding[key] != build.get(key):
+            raise RuntimeError(f"构建的 {key} 与项目绑定不一致")
+    origin = git_value(root, "remote", "get-url", "origin")
+    if origin and build.get("repositoryUrl") and repository_key(origin) != repository_key(build["repositoryUrl"]):
+        raise RuntimeError("当前项目 origin 与本次构建登记的仓库不一致")
     if project_id and project_id != build["appId"]:
         raise RuntimeError("buildId 所属应用与项目绑定的 appId 不一致")
     if args.repository_url and build.get("repositoryUrl") and repository_key(args.repository_url) != repository_key(build["repositoryUrl"]):
@@ -306,15 +376,26 @@ def deploy(args):
     if not repository_url:
         raise RuntimeError("构建记录没有 Gitee 仓库地址；请通过 --repository-url 提供")
     app_id = build["appId"]
-    commit = args.commit or ""
+    commit = (args.commit or "").lower()
     if not re.fullmatch(r"[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64}", commit):
         raise RuntimeError("部署必须通过 --commit 指定已推送的完整 Git commit SHA，不能使用基线 SHA 或浮动分支")
+    if build.get("workflowPolicyVersion") and build.get("checksEvidence", {}).get("commit") != commit:
+        raise RuntimeError("自检记录的 commit 与部署 commit 不一致，请提交代码后重新运行 check")
     build.update(repositoryUrl=repository_url, branch=branch, commit=commit, status="BUILDING", updatedAt=now())
     image_tag = args.image_tag or commit
     build["imageTag"] = image_tag
     add_log(build, f"准备触发 Jenkins CI：{branch} @ {commit}，镜像 tag={image_tag}", step_id="ci-trigger")
     save_build(build)
-    result = request("POST", "/api/cicd/builds/" + urllib.parse.quote(args.build_id, safe="") + "/ci", {"gitUrl": repository_url, "gitBranch": branch, "appName": build.get("appName", app_id), "imageTag": image_tag})
+    parameters = {
+        "gitUrl": repository_url,
+        "gitBranch": branch,
+        "appName": app_id if build.get("component") else build.get("appName", app_id),
+        "imageTag": image_tag,
+        "appId": app_id,
+    }
+    if build.get("systemId"):
+        parameters["systemId"] = build["systemId"]
+    result = request("POST", "/api/cicd/builds/" + urllib.parse.quote(args.build_id, safe="") + "/ci", parameters)
     print(json.dumps({**result, "branch": branch, "commit": commit, "imageTag": image_tag}, ensure_ascii=False, indent=2))
 
 
@@ -332,7 +413,7 @@ def wait_for_build(args):
         status = build.get("status", "")
         if status in ("PUBLISHED", "SUCCESS", "FAILED") or (status == "CD_FAILED" and build.get("retryCount", 0) >= 3):
             print(json.dumps({key: build.get(key) for key in
-                              ("id", "status", "branch", "commit", "imageTag", "ci", "cd", "retryCount", "routeId", "publicUrl", "failure")},
+                              ("id", "appId", "systemId", "component", "status", "repositoryUrl", "branch", "commit", "imageTag", "ci", "cd", "retryCount", "routeId", "frontendUrl", "backendUrl", "publicUrl", "failure")},
                              ensure_ascii=False, indent=2))
             if status in ("FAILED", "CD_FAILED"):
                 raise RuntimeError(build.get("failure", "部署失败"))
@@ -349,6 +430,8 @@ def publish(args):
     build = get_build(args.build_id)
     ensure_editable(build)
     verify_ready(build)
+    if build.get("component") or build.get("workflowPolicyVersion"):
+        raise RuntimeError("当前构建请使用 deploy 和 wait 完成中台 CI/CD 发布")
     if args.branch != "main":
         raise RuntimeError("外部 publish 仅支持 main 生产发布；按分支部署请使用 deploy")
     if not re.fullmatch(r"[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64}", args.commit):
@@ -418,21 +501,182 @@ def fail(args):
     print(f"已记录失败：{args.stage}")
 
 
+
+def recover(root, build_id=None, session_id="", delivery_required=None):
+    binding = project_binding(root / ".aoker/app.json")
+    if not binding:
+        raise RuntimeError("项目缺少 .aoker/app.json，请通过 start 登记或恢复已有应用绑定")
+    app = request("GET", "/api/platform/apps/" + urllib.parse.quote(binding["appId"], safe=""))
+    for key, registered in (("appId", app.get("id")), ("systemId", app.get("systemId")),
+                            ("component", app.get("component"))):
+        if binding.get(key) != registered:
+            raise RuntimeError(f"本地 {key} 与中台登记不一致，请核对项目绑定")
+    origin = git_value(root, "remote", "get-url", "origin")
+    if origin and app.get("repositoryUrl") and repository_key(origin) != repository_key(app["repositoryUrl"]):
+        raise RuntimeError("当前仓库 origin 与中台登记不一致")
+    branch = git_value(root, "branch", "--show-current") or "main"
+    state = read_json(state_path(root, session_id, branch), {})
+    selected = build_id or state.get("buildId")
+    if selected:
+        build = get_build(selected)
+    else:
+        scope = {key: value for key, value in binding.items() if key in ("systemId", "appId")}
+        builds = request("GET", "/api/platform/builds?" + urllib.parse.urlencode(scope))
+        active = [item for item in builds if item.get("branch", "main") == branch
+                  and item.get("status") not in ("PUBLISHED", "SUCCESS", "FAILED")
+                  and not (item.get("status") == "CD_FAILED" and item.get("retryCount", 0) >= 3)]
+        if len(active) > 1:
+            raise RuntimeError("当前分支存在多个活动构建，请结合任务指定 --build-id "
+                               + ", ".join(item["id"] for item in active))
+        build = active[0] if active else None
+    if not build and delivery_required:
+        raise RuntimeError("当前没有可绑定的构建，请先执行 start --existing 或指定 --build-id")
+    if build:
+        for key in ("appId", "systemId", "component"):
+            if build.get(key) != binding.get(key):
+                raise RuntimeError(f"构建的 {key} 与仓库绑定不一致")
+        if build.get("repositoryUrl") and app.get("repositoryUrl") and repository_key(build["repositoryUrl"]) != repository_key(app["repositoryUrl"]):
+            raise RuntimeError("构建仓库与中台应用登记不一致")
+        if build.get("branch", "main") != branch:
+            raise RuntimeError("构建分支与当前分支不一致，请切换到对应分支后恢复")
+        if build.get("workflowPolicyVersion", POLICY_VERSION) != POLICY_VERSION:
+            raise RuntimeError("构建的工作流策略版本与当前 Skill 不兼容，请更新项目 Skill")
+        state.update(buildId=build["id"], branch=branch, updatedAt=now())
+        if delivery_required is not None:
+            state["deliveryRequired"] = delivery_required
+        write_state(root, session_id, branch, state)
+    result = {**binding, "branch": branch, "headCommit": git_value(root, "rev-parse", "--verify", "HEAD"),
+              "skillVersion": SKILL_VERSION, "workflowPolicyVersion": POLICY_VERSION,
+              "sessionId": session_id, "build": None}
+    if build:
+        fields = ("id", "status", "branch", "commit", "buildType", "skillVersion", "workflowPolicyVersion",
+                  "retryCount", "publicUrl")
+        summary = {key: build.get(key) for key in fields if key in build}
+        summary["publicationVerified"] = published(build)
+        summary["failure"] = str(build.get("failure", ""))[:1000]
+        summary["ci"] = {key: build.get("ci", {}).get(key) for key in ("status", "buildUrl")}
+        summary["cd"] = {"status": build.get("cd", {}).get("status")}
+        for key in ("progress", "todos"):
+            summary[key] = [{name: str(item[name])[:160] for name in ("id", "title", "status", "phase") if name in item}
+                            for item in build.get(key, [])[:20]]
+            summary[key + "Count"] = len(build.get(key, []))
+        result["build"] = summary
+        result["nextAction"] = "依据中台阶段和 TODO 继续当前任务，完整详情通过 buildId 查询"
+    else:
+        result["nextAction"] = "当前分支没有活动构建，涉及新变更时执行 start --existing"
+    return result
+
+
+def resume(args):
+    root = project_root(args.project_dir)
+    policy = read_json(root / ".aoker/policy.json", {})
+    global API
+    API = os.getenv("PLATFORM_API_URL", policy.get("platformApiUrl", API)).rstrip("/")
+    result = recover(root, args.build_id, args.session_id or "", args.delivery_required)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def install(args):
+    root = project_root(args.project_dir)
+    project_binding(root / ".aoker/app.json")
+    print(json.dumps({"installedFiles": install_project(root, API), "skillVersion": SKILL_VERSION},
+                     ensure_ascii=False, indent=2))
+
+
+def check_project(args):
+    root = project_root(args.project_dir)
+    recovered = recover(root, args.build_id)
+    build = get_build(args.build_id)
+    ensure_editable(build)
+    command = args.check_command
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        raise RuntimeError("check 需要在 -- 后提供实际自检命令及参数")
+    commit = recovered["headCommit"]
+    if not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", commit):
+        raise RuntimeError("请先提交代码，再对已提交的版本运行自检")
+    if git_value(root, "status", "--porcelain"):
+        raise RuntimeError("自检前请提交工作区改动，以便将结果绑定到 commit")
+    stage = next((item for item in build.get("progress", []) if item.get("id") == "checks"), None)
+    if stage is None:
+        raise RuntimeError("构建缺少 checks 阶段，请核对中台记录")
+    stage.update(status="RUNNING", startedAt=now())
+    build.pop("checksEvidence", None)
+    save_build(build)
+    started = now()
+    startup_error = ""
+    try:
+        result = subprocess.run(command, cwd=root, check=False)
+        exit_code = result.returncode
+    except OSError as error:
+        exit_code = -1
+        startup_error = str(error)
+    unchanged = (git_value(root, "rev-parse", "--verify", "HEAD") == commit
+                 and not git_value(root, "status", "--porcelain"))
+    success = exit_code == 0 and unchanged
+    # Preserve task updates made while the check command was running.
+    latest = get_build(args.build_id)
+    ensure_editable(latest)
+    build = latest
+    stage = next(item for item in build["progress"] if item.get("id") == "checks")
+    if startup_error:
+        add_log(build, f"自检命令启动失败 {startup_error}", "ERROR", "checks")
+    build["checksEvidence"] = {"commit": commit, "command": command, "exitCode": exit_code,
+                               "startedAt": started, "completedAt": now(), "cleanWorktree": unchanged,
+                               "source": "local-command"}
+    stage.update(status="SUCCESS" if success else "FAILED", completedAt=now())
+    add_log(build, f"自检命令 {json.dumps(command, ensure_ascii=False)}，exitCode={exit_code}，commit={commit}，工作区一致={unchanged}",
+            "INFO" if success else "ERROR", "checks")
+    if not success:
+        build.update(status="FAILED", failedStage="checks", failure="自检失败或执行期间源码发生变化")
+    build["updatedAt"] = now()
+    save_build(build)
+    if not success:
+        raise RuntimeError(build["failure"])
+    print(json.dumps(build["checksEvidence"], ensure_ascii=False, indent=2))
+
+
 def parser():
     root = argparse.ArgumentParser(description="AI 中台应用构建生命周期上报工具")
     commands = root.add_subparsers(dest="command", required=True)
     p = commands.add_parser("start", help="创建应用与初始构建中记录")
     for flag in ("name", "app-id", "owner", "department"):
         p.add_argument("--" + flag)
+    p.add_argument("--system-id", help="前后端共同的系统标识，配合 --component 使用")
+    p.add_argument("--component", choices=("frontend", "backend"), help="当前独立仓库的前后端角色")
     p.add_argument("--project-dir", help="应用项目根目录，默认取当前 Git 仓库根目录")
     p.add_argument("--description", default="")
     p.add_argument("--tier", choices=("small", "medium"), default="small")
+    p.add_argument("--session-id", help="Hook 提供的当前会话标识")
+    p.add_argument("--delivery-required", action="store_true", help="用户要求当前会话完成发布")
     p.add_argument("--existing", action="store_true", help="为已登记应用创建新版本构建记录")
+    p.add_argument("--helm-chart", help="deploy-server 上当前组件 Helm chart 的可读路径")
+    p.add_argument("--namespace", help="当前组件的 Kubernetes 命名空间")
     p.add_argument("--build-id")
     p.add_argument("--repository-url", default="")
     p.add_argument("--branch")
     p.add_argument("--commit", default="")
     p.set_defaults(func=start)
+
+    p = commands.add_parser("install", help="为已有仓库安装或更新持久规则、Skill 和 Trae Hook")
+    p.add_argument("--project-dir")
+    p.set_defaults(func=install)
+
+    p = commands.add_parser("resume", help="校验仓库身份并从中台恢复当前任务")
+    p.add_argument("--project-dir")
+    p.add_argument("--build-id")
+    p.add_argument("--session-id")
+    delivery = p.add_mutually_exclusive_group()
+    delivery.add_argument("--delivery-required", dest="delivery_required", action="store_true", default=None)
+    delivery.add_argument("--delivery-optional", dest="delivery_required", action="store_false")
+    p.set_defaults(func=resume)
+
+    p = commands.add_parser("check", help="执行自检并将实际退出码绑定到已提交的源码版本")
+    p.add_argument("--project-dir")
+    p.add_argument("--build-id", required=True)
+    p.add_argument("check_command", nargs=argparse.REMAINDER)
+    p.set_defaults(func=check_project)
 
     p = commands.add_parser("step", help="上报构建步骤、状态和日志")
     p.add_argument("--build-id", required=True)
@@ -492,6 +736,8 @@ def parser():
 if __name__ == "__main__":
     args = parser().parse_args()
     try:
+        connection = read_json(project_root(getattr(args, "project_dir", None)) / ".aoker/policy.json", {})
+        API = os.getenv("PLATFORM_API_URL", connection.get("platformApiUrl", API)).rstrip("/")
         args.func(args)
     except (RuntimeError, KeyError, ValueError, OSError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
