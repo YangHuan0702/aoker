@@ -10,7 +10,6 @@ backend/platform-api/             平台 API、CI/CD 编排、构建日志和网
 backend/deploy-server/            Helm 发布、健康检查、回滚和回调日志
 backend/gateway/                  Spring Cloud Gateway 数据面
 skills/build-system/              分发给用户的新建与维护 Skill
-workflow/                         兼容旧分发路径，内容与 skills/build-system 同步
 ```
 
 ## CI/CD 链路
@@ -52,7 +51,7 @@ python "$WORKFLOW" pushed --build-id "$BUILD_ID" --commit "$COMMIT_SHA" \
 python "$WORKFLOW" wait --build-id "$BUILD_ID" --interval-seconds 5
 ```
 
-`workflow/` 保留为兼容路径。旧版单仓库绑定仍可使用，新版脚本通过 pushed 交接并用 wait 等待中台发布，旧 deploy 命令兼容为推送完成上报。初次交付完整系统需前后端各自 CI、CD、网关发布成功并完成联调。
+旧版单仓库绑定仍可使用，新版脚本通过 pushed 交接并用 wait 等待中台发布，旧 deploy 命令兼容为推送完成上报。初次交付完整系统需前后端各自 CI、CD、网关发布成功并完成联调。
 
 
 ## 中台失败重试
