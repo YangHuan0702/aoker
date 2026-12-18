@@ -11,24 +11,12 @@ database:
   username: aoker
 jenkins:
   url: https://jenkins.example.com/job/common-ci/build
-gatewayPublicBaseUrl: https://apps.example.com
 
 deployServer:
   targetNamespaces:
     - name: aoker-apps
       create: true
   # chartsClaim: application-charts
-
-# The default executor mode uses a privileged Docker sidecar.
-# To use an external Docker engine instead, configure all three addresses:
-# executor:
-#   docker:
-#     mode: external
-#     host: tcp://docker-builder.internal:2376
-#     healthcheckHost: docker-builder.internal
-#     serviceHost: docker-builder.internal
-# Add DOCKER_TLS_VERIFY/DOCKER_CERT_PATH and mount the client certificate Secret
-# via services.executor.extraEnv/extraVolumes/extraVolumeMounts.
 
 # Enable when the cluster has an Ingress controller and matching DNS/TLS.
 ingress:

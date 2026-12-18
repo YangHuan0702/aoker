@@ -14,21 +14,21 @@ if [[ "$PUSH_IMAGES" != true && "$PUSH_IMAGES" != false ]]; then
     echo 'PUSH_IMAGES must be true or false' >&2
     exit 2
 fi
-modules=(platform-api gateway executor deploy-server)
+modules=(platform-api gateway deploy-server)
 if (( $# > 0 )); then
     modules=("$@")
 fi
 # Validate the complete selection before building or pushing any image.
 for module in "${modules[@]}"; do
     case "$module" in
-        platform-api|gateway|executor|deploy-server) ;;
+        platform-api|gateway|deploy-server) ;;
         *) echo "Unknown backend module: $module" >&2; exit 2 ;;
     esac
 done
 for module in "${modules[@]}"; do
     image="$REGISTRY_PREFIX/aoker-$module:$IMAGE_TAG"
     echo "Building $module -> $image"
-    docker build --pull --file "$repo_dir/backend/$module/Dockerfile" --tag "$image" "$repo_dir/backend"
+    docker build --pull --file "$repo_dir/$module/Dockerfile" --tag "$image" "$repo_dir"
     if [[ "$PUSH_IMAGES" == true ]]; then
         docker push "$image"
     fi

@@ -1,0 +1,28 @@
+server:
+  port: 8080
+spring:
+  application:
+    name: platform-api
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/aoker}
+    username: ${DATABASE_USER:aoker}
+    password: ${DATABASE_PASSWORD:aoker}
+    driver-class-name: org.postgresql.Driver
+platform:
+  ci:
+    jenkins-url: ${JENKINS_URL:http://124.222.172.18:8080/job/common-ci/build}
+    jenkins-token: ${JENKINS_TOKEN:yanghuan}
+    api-token: ${PLATFORM_TOKEN:}
+    callback-token: ${PLATFORM_CALLBACK_TOKEN:}
+    poll-ms: ${CI_POLL_MS:5000}
+  deploy-server:
+    url: ${DEPLOY_SERVER_URL:http://localhost:8091}
+    token: ${DEPLOY_SERVER_TOKEN:}
+mybatis:
+  configuration:
+    map-underscore-to-camel-case: true
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info

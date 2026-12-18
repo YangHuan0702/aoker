@@ -1,0 +1,9 @@
+**
+!pom.xml
+!platform-api/
+!platform-api/**
+!gateway/
+!gateway/**
+!deploy-server/
+!deploy-server/**
+**/target

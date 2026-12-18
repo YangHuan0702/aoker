@@ -1,28 +1,27 @@
 # Aoker 后端 Kubernetes 部署
 
-保持一个 Git 仓库和一个 Maven 父工程，四个进程分别拥有镜像、Deployment 和 Service。默认在一个命名空间内安装一个 release。
+保持一个 Git 仓库和一个 Maven 父工程，三个进程分别拥有镜像、Deployment 和 Service。默认在一个命名空间内安装一个 release。
 
 | 服务 | 镜像名 | 容器端口 | 用途 |
 | --- | --- | --- | --- |
 | platform-api | aoker-platform-api | 8080 | API、数据库迁移、流水线与路由控制 |
 | gateway | aoker-gateway | 8081 | API 与已发布应用的流量入口 |
-| executor | aoker-executor | 8090 | 兼容现有 Docker 执行接口 |
 | deploy-server | aoker-deploy-server | 8091 | Helm 应用发布、回滚、回调 |
 
 ## 构建和推送
 
-以下命令从本仓库根目录执行。后端四个 Dockerfile 都使用 `backend/` 作为上下文，每个只编译对应模块，使用 Docker BuildKit 的 Maven 缓存复用依赖。`backend/Dockerfile` 保留为 platform-api 的兼容入口。
+以下命令从本仓库根目录执行。后端三个 Dockerfile 都使用仓库根目录作为上下文，每个只编译对应模块，使用 Docker BuildKit 的 Maven 缓存复用依赖。
 
 ```bash
 export REGISTRY_PREFIX=harbor.example.com/aoker
 export IMAGE_TAG="$(git rev-parse HEAD)"
 export PUSH_IMAGES=true
 docker login harbor.example.com
-mvn -f backend/pom.xml clean verify
+mvn clean verify
 bash ci/build-backend-images.sh
 ```
 
-只重建指定服务可执行 `bash ci/build-backend-images.sh gateway deploy-server`。默认构建全部四个。`PUSH_IMAGES=false` 时只在本地构建。
+只重建指定服务可执行 `bash ci/build-backend-images.sh gateway deploy-server`。默认构建全部三个。`PUSH_IMAGES=false` 时只在本地构建。
 
 ## 集群配置
 
@@ -36,7 +35,6 @@ bash ci/build-backend-images.sh
 DATABASE_PASSWORD=replace-database-password
 PLATFORM_TOKEN=replace-agent-api-token
 PLATFORM_CALLBACK_TOKEN=replace-deploy-callback-token
-EXECUTOR_TOKEN=replace-executor-token
 DEPLOY_SERVER_TOKEN=replace-deploy-api-token
 JENKINS_TOKEN=replace-jenkins-trigger-token
 ```
@@ -49,17 +47,7 @@ kubectl -n aoker create secret docker-registry aoker-registry \
   --docker-username="$REGISTRY_USER" --docker-password="$REGISTRY_PASSWORD"
 ```
 
-chart 将 API 的 executor、deploy-server、回调地址和 gateway 的控制面地址配置成集群 Service 地址。前端若放在同一命名空间，现有 nginx 的 `platform-api:8080` 可以直接使用。网关 Ingress 默认关闭，可在集群配置中启用并设置域名、IngressClass 和 TLS；应用链接的域名也需解析到对应入口。前端镜像及其入口由前端部署单独管理。
-
-## executor 的 Docker 依赖
-
-executor 当前执行 `docker build` 和 `docker run`，并向网关返回 Docker 容器地址；应用的 Jenkins → deploy-server → Helm 主链路不依赖该执行接口。
-
-chart 默认提供 executor 同 Pod 的 Docker-in-Docker 容器，通过共享 Unix socket 调用 Docker。此容器需要 `privileged` 权限，集群策略必须允许。应用端口映射到 executor Pod IP，可供 gateway 访问；集群网络策略需允许相应端口。没有挂载节点的 Docker socket，也不要求节点使用 Docker 容器运行时。
-
-executor 必须保持单副本，更新策略为 `Recreate`。默认 Docker 数据使用 `emptyDir`，executor Pod 删除或重新调度会丢失其中的运行容器，已发布的 Pod IP 路由也随之失效。为长期运行的业务使用 Jenkins → Helm 主链路。若需要保留现有 Docker 容器，应选择 `executor.docker.mode=external` 并连接独立的 Docker 主机，配置 `host`（Docker API）、`healthcheckHost`（executor 健康检查地址）和 `serviceHost`（gateway 能访问的业务地址）。TLS 证书通过 `services.executor.extraVolumes`、`extraVolumeMounts` 和 `extraEnv` 注入。
-
-若不使用旧 Docker 接口，可以设置 `services.executor.enabled=false`；其他三个服务可独立运行。
+chart 将 API 的 deploy-server、回调地址和 gateway 的控制面地址配置成集群 Service 地址。前端若放在同一命名空间，现有 nginx 的 `platform-api:8080` 可以直接使用。网关 Ingress 默认关闭，可在集群配置中启用并设置域名、IngressClass 和 TLS；应用链接的域名也需解析到对应入口。前端镜像及其入口由前端部署单独管理。
 
 ## deploy-server 的权限与应用 chart
 
@@ -90,11 +78,11 @@ helm upgrade aoker deploy/helm/aoker-backend -n aoker \
   --atomic --wait --timeout 10m
 ```
 
-更新 Secret 后需要重启读取它的服务：`kubectl -n aoker rollout restart deployment/aoker-platform-api deployment/aoker-executor deployment/aoker-deploy-server`。
+更新 Secret 后需要重启读取它的服务：`kubectl -n aoker rollout restart deployment/aoker-platform-api deployment/aoker-deploy-server`。
 
 ## Jenkins
 
-为本仓库新建 Pipeline from SCM，Script Path 填 `Jenkinsfile.backend`。该文件负责中台自身的四个后端服务；应用仓库继续走 `common-ci`。
+为本仓库新建 Pipeline from SCM，Script Path 填 `Jenkinsfile.backend`。该文件负责中台自身的三个后端服务；应用仓库继续走 `common-ci`。
 
 Jenkins 执行节点需要 Bash、Git、启用 BuildKit 的 Docker 引擎；启用发布时还需要 Helm 3 和集群网络。Maven 校验运行在 JDK 21 镜像中，工作区必须位于 Docker 引擎可挂载的路径。这里使用宿主执行节点的 Docker；若节点自身也是容器，需要把 Jenkins 工作区以相同绝对路径提供给 Docker 引擎。
 
@@ -108,4 +96,12 @@ Jenkins 执行节点需要 Bash、Git、启用 BuildKit 的 Docker 引擎；启�
 - `K8S_NAMESPACE` / `RELEASE_NAME`：默认都是 `aoker`。
 - `VALUES_FILE`：仓库内的集群配置路径；不要直接使用未修改的示例文件。
 
-流水线先执行所有模块的 `clean verify`，再分别构建和推送四个镜像，最后可选执行 `helm upgrade --install` 并等待就绪。任一步骤失败会保留原始命令输出和退出码，Maven 测试报告作为 Jenkins 构件归档。
+流水线先执行所有模块的 `clean verify`，再分别构建和推送三个镜像，最后可选执行 `helm upgrade --install` 并等待就绪。任一步骤失败会保留原始命令输出和退出码，Maven 测试报告作为 Jenkins 构件归档。
+
+## 从旧版本升级
+
+项目目录已调整为根目录的 `platform-api/`、`gateway/`、`deploy-server/`，前端目录为 `ai-center-web/`。在仓库根目录执行 `mvn clean verify`，后端 Docker 构建上下文也使用仓库根目录。
+
+旧 Docker executor 服务、`/api/executor/jobs` 接口及 Docker-in-Docker 配置已移除。升级前结束旧 executor 的执行任务；旧 Docker 部署的业务容器不会自动迁移到 Kubernetes，需要重新走 Jenkins → deploy-server → Helm 发布。移除自定义 values 中旧服务的配置，并使用本版本 values 升级，避免沿用 `--reuse-values`。Helm 会删除同一 release 中被移除的旧 Deployment 和 Service，其他方式安装的旧服务需自行下线。
+
+Flyway V9 将历史构建的 `executorSubmittedAt` 改名为 `pipelineSubmittedAt`，保留提交时间及现有构建、日志和路由，删除废弃的部署锁表。旧 Flyway 迁移保持不变。应用仓库应重新运行本仓库的 `platform_workflow.py install --project-dir <应用目录>` 更新分发脚本。

@@ -1,12 +1,6 @@
-{{- $ports := dict "platform-api" 8080 "gateway" 8081 "executor" 8090 "deploy-server" 8091 }}
+{{- $ports := dict "platform-api" 8080 "gateway" 8081 "deploy-server" 8091 }}
 {{- range $name, $service := .Values.services }}
 {{- if $service.enabled }}
-{{- if and (eq $name "executor") (ne (int $service.replicas) 1) }}
-{{- fail "executor currently requires services.executor.replicas=1" }}
-{{- end }}
-{{- if and (eq $name "executor") (not (has $.Values.executor.docker.mode (list "dind" "external"))) }}
-{{- fail "executor.docker.mode must be dind or external" }}
-{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -17,10 +11,6 @@ metadata:
     app.kubernetes.io/component: {{ $name }}
 spec:
   replicas: {{ $service.replicas }}
-  {{- if eq $name "executor" }}
-  strategy:
-    type: Recreate
-  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: aoker-backend
@@ -57,7 +47,7 @@ spec:
             {{- if eq $name "platform-api" }}
             - name: MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE
               value: readinessState,db
-            {{- range $key := list "DATABASE_PASSWORD" "PLATFORM_TOKEN" "PLATFORM_CALLBACK_TOKEN" "EXECUTOR_TOKEN" "DEPLOY_SERVER_TOKEN" "JENKINS_TOKEN" }}
+            {{- range $key := list "DATABASE_PASSWORD" "PLATFORM_TOKEN" "PLATFORM_CALLBACK_TOKEN" "DEPLOY_SERVER_TOKEN" "JENKINS_TOKEN" }}
             - name: {{ $key }}
               valueFrom:
                 secretKeyRef:
@@ -68,7 +58,6 @@ spec:
             - name: PLATFORM_API_URI
               value: {{ include "aoker.url" (dict "root" $ "component" "platform-api") | quote }}
             {{- else if eq $name "deploy-server" }}
-            # Namespaces are provisioned by the chart; app credentials are namespaced.
             - name: DEPLOY_CREATE_NAMESPACE
               value: "false"
             {{- range $key := list "DEPLOY_SERVER_TOKEN" "PLATFORM_CALLBACK_TOKEN" }}
@@ -77,31 +66,6 @@ spec:
                 secretKeyRef:
                   name: {{ $.Values.existingSecret }}
                   key: {{ $key }}
-            {{- end }}
-            {{- else if eq $name "executor" }}
-            - name: EXECUTOR_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $.Values.existingSecret }}
-                  key: EXECUTOR_TOKEN
-            - name: EXECUTOR_DATA_DIR
-              value: /var/lib/aoker-executor
-            {{- if eq $.Values.executor.docker.mode "dind" }}
-            - name: DOCKER_HOST
-              value: unix:///var/run/aoker-docker/docker.sock
-            - name: EXECUTOR_DOCKER_HOST
-              value: "127.0.0.1"
-            - name: EXECUTOR_SERVICE_HOST
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
-            {{- else }}
-            - name: DOCKER_HOST
-              value: {{ required "executor.docker.host is required for external Docker" $.Values.executor.docker.host | quote }}
-            - name: EXECUTOR_DOCKER_HOST
-              value: {{ required "executor.docker.healthcheckHost is required for external Docker" $.Values.executor.docker.healthcheckHost | quote }}
-            - name: EXECUTOR_SERVICE_HOST
-              value: {{ required "executor.docker.serviceHost is required for external Docker" $.Values.executor.docker.serviceHost | quote }}
             {{- end }}
             {{- end }}
             {{- with $service.extraEnv }}
@@ -124,16 +88,8 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml ($service.resources | default $.Values.resources) | nindent 12 }}
-          {{- if or (eq $name "executor") (and (eq $name "deploy-server") $.Values.deployServer.chartsClaim) $service.extraVolumeMounts }}
+          {{- if or (and (eq $name "deploy-server") $.Values.deployServer.chartsClaim) $service.extraVolumeMounts }}
           volumeMounts:
-            {{- if eq $name "executor" }}
-            - name: executor-work
-              mountPath: /var/lib/aoker-executor
-            {{- if eq $.Values.executor.docker.mode "dind" }}
-            - name: docker-socket
-              mountPath: /var/run/aoker-docker
-            {{- end }}
-            {{- end }}
             {{- if and (eq $name "deploy-server") $.Values.deployServer.chartsClaim }}
             - name: application-charts
               mountPath: /charts
@@ -143,42 +99,8 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           {{- end }}
-        {{- if and (eq $name "executor") (eq $.Values.executor.docker.mode "dind") }}
-        - name: docker
-          image: {{ $.Values.executor.docker.image | quote }}
-          args: [dockerd, "--host=unix:///var/run/aoker-docker/docker.sock", "--tls=false"]
-          securityContext:
-            privileged: true
-          env:
-            - name: DOCKER_TLS_CERTDIR
-              value: ""
-            - name: DOCKER_HOST
-              value: unix:///var/run/aoker-docker/docker.sock
-          readinessProbe:
-            exec:
-              command: [docker, info]
-            initialDelaySeconds: 5
-            periodSeconds: 10
-          resources:
-            {{- toYaml $.Values.executor.docker.resources | nindent 12 }}
-          volumeMounts:
-            - name: docker-socket
-              mountPath: /var/run/aoker-docker
-            - name: docker-data
-              mountPath: /var/lib/docker
-        {{- end }}
-      {{- if or (eq $name "executor") (and (eq $name "deploy-server") $.Values.deployServer.chartsClaim) $service.extraVolumes }}
+      {{- if or (and (eq $name "deploy-server") $.Values.deployServer.chartsClaim) $service.extraVolumes }}
       volumes:
-        {{- if eq $name "executor" }}
-        - name: executor-work
-          {{- toYaml $.Values.executor.workVolume | nindent 10 }}
-        {{- if eq $.Values.executor.docker.mode "dind" }}
-        - name: docker-socket
-          emptyDir: {}
-        - name: docker-data
-          {{- toYaml $.Values.executor.dockerVolume | nindent 10 }}
-        {{- end }}
-        {{- end }}
         {{- if and (eq $name "deploy-server") $.Values.deployServer.chartsClaim }}
         - name: application-charts
           persistentVolumeClaim:

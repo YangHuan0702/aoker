@@ -5,15 +5,17 @@ AI 中台负责记录应用构建生命周期，并在代码推送后自动触�
 ## 项目结构
 
 ```text
-frontend/                         React + TypeScript + Vite 控制台
-backend/platform-api/             平台 API、CI/CD 编排、构建日志和网关控制面
-backend/deploy-server/            Helm 发布、健康检查、回滚和回调日志
-backend/gateway/                  Spring Cloud Gateway 数据面
-backend/executor/                 兼容 Docker 执行服务
-deploy/helm/aoker-backend/         四个后端服务的 Kubernetes Helm chart
-Jenkinsfile.backend               本仓库后端校验、四镜像构建推送及可选部署
-skills/build-system/              分发给用户的新建与维护 Skill
+ai-center-web/                         React + TypeScript + Vite 控制台
+platform-api/                          平台 API、CI/CD 编排、构建日志和网关控制面
+deploy-server/                         Helm 发布、健康检查、回滚和回调日志
+gateway/                               Spring Cloud Gateway 数据面
+pom.xml                                三个后端服务共用的 Maven 父工程
+deploy/helm/aoker-backend/              三个服务的 Kubernetes Helm chart
+Jenkinsfile.backend                    后端校验、镜像构建推送及可选部署
+skills/build-system/                   分发给用户的新建与维护 Skill
 ```
+
+旧 Docker executor 已移除，应用统一由 Jenkins 构建镜像、deploy-server 通过 Helm 发布到 Kubernetes；platform-api 负责状态与网关编排。升级已有环境见 [升级说明](deploy/helm/aoker-backend/README.md#从旧版本升级)。
 
 ## CI/CD 链路
 
@@ -33,40 +35,39 @@ skills/build-system/              分发给用户的新建与维护 Skill
 
 先准备 Node.js 20+、JDK 21、Maven 3.9+、PostgreSQL 和 Helm。分别设置不同的 `PLATFORM_TOKEN`、`PLATFORM_CALLBACK_TOKEN`、`DEPLOY_SERVER_TOKEN`，再设置 `JENKINS_URL`、`JENKINS_TOKEN`、`DEPLOY_SERVER_URL` 后启动平台 API、deploy-server、网关和前端。Agent 环境仅配置 `PLATFORM_TOKEN`。平台 API 与 deploy-server 使用 `DEPLOY_SERVER_TOKEN` 调用部署，deploy-server 使用 `PLATFORM_CALLBACK_TOKEN` 向平台回调。回调凭据与 Agent 凭据相同时平台会拒绝回调。默认端口为平台 API `8080`、deploy-server `8091`、网关 `8081`、前端 `5173`。
 
-在仓库根目录构建全部后端模块（platform-api、gateway、executor、deploy-server）：
+在仓库根目录构建全部后端模块（platform-api、gateway、deploy-server）：
 
 ```bash
-mvn -f backend/pom.xml clean verify
+mvn clean verify
 ```
 
-也可以进入 `backend/` 后执行 `mvn clean verify`。Maven 没有 `build` 生命周期阶段，不能使用 `mvn clean build`；只需编译、测试和打包时可使用 `mvn clean package`。各服务的 JAR 输出到对应模块的 `target/` 目录。
+Maven 没有 `build` 生命周期阶段，不能使用 `mvn clean build`；只需编译、测试和打包时可使用 `mvn clean package`。各服务的 JAR 输出到对应模块的 `target/` 目录。
 
 以下启动命令分别在独立终端中从仓库根目录执行：
 
 ```bash
-cd frontend && npm install && npm run dev
-mvn -f backend/pom.xml -pl platform-api spring-boot:run
-mvn -f backend/pom.xml -pl deploy-server spring-boot:run
-mvn -f backend/pom.xml -pl gateway spring-boot:run
+cd ai-center-web && npm install && npm run dev
+mvn -pl platform-api spring-boot:run
+mvn -pl deploy-server spring-boot:run
+mvn -pl gateway spring-boot:run
 ```
 
-在 `backend/` 运行 `mvn test` 可执行平台回归测试，覆盖系统与应用归属校验、查询筛选、身份更新保护、独立部署入参、回调重放和路由发布。
+在仓库根目录运行 `mvn test` 可执行平台回归测试，覆盖系统与应用归属校验、查询筛选、身份更新保护、独立部署入参、回调重放和路由发布。
 
-Jenkins 构建本仓库镜像时，后端 Dockerfile 使用 `backend/` 作为构建上下文，前端使用 `frontend/`。以下命令从仓库根目录执行：
+Jenkins 构建本仓库镜像时，后端 Dockerfile 使用仓库根目录作为构建上下文，前端使用 `ai-center-web/`。以下命令从仓库根目录执行：
 
 ```bash
-docker build -f backend/platform-api/Dockerfile -t aoker-platform-api:ci backend
-docker build -f backend/gateway/Dockerfile -t aoker-gateway:ci backend
-docker build -f backend/executor/Dockerfile -t aoker-executor:ci backend
-docker build -f backend/deploy-server/Dockerfile -t aoker-deploy-server:ci backend
-docker build -f frontend/Dockerfile -t aoker-frontend:ci frontend
+docker build -f platform-api/Dockerfile -t aoker-platform-api:ci .
+docker build -f gateway/Dockerfile -t aoker-gateway:ci .
+docker build -f deploy-server/Dockerfile -t aoker-deploy-server:ci .
+docker build -f ai-center-web/Dockerfile -t aoker-ai-center-web:ci ai-center-web
 ```
 
 Jenkins 的 `script returned exit code 1` 仅表示脚本执行失败，定位时查看该构建 Console Output 中失败命令及其前面的首条错误；本地 Maven 构建通过只验证编译、测试和打包，镜像构建、推送等 CI 步骤需分别核对。
 
 ## 后端发布到 Kubernetes
 
-后端保留 Maven 多模块结构，platform-api、gateway、executor、deploy-server 分别构建镜像，分别运行在独立的 Deployment 和 Service 中。`backend/Dockerfile` 是 platform-api 的兼容入口，不代表其他服务已构建或发布。
+根目录的 `pom.xml` 管理 platform-api、gateway、deploy-server 三个模块，各自构建镜像并运行在独立的 Deployment 和 Service 中。
 
 ```bash
 export REGISTRY_PREFIX=harbor.example.com/aoker
@@ -75,9 +76,9 @@ export PUSH_IMAGES=true
 bash ci/build-backend-images.sh
 ```
 
-在 Jenkins 中为本仓库使用 `Jenkinsfile.backend`，填写镜像仓库及凭据；该流水线先校验全部模块，再构建推送四个镜像，可通过 `DEPLOY_TO_K8S` 开启 Helm 发布。它与应用仓库使用的 `common-ci` 是两个任务。
+在 Jenkins 中为本仓库使用 `Jenkinsfile.backend`，填写镜像仓库及凭据；该流水线先校验全部模块，再构建推送三个镜像，可通过 `DEPLOY_TO_K8S` 开启 Helm 发布。它与应用仓库使用的 `common-ci` 是两个任务。
 
-Kubernetes 使用 `deploy/helm/aoker-backend` chart。先配置数据库、Secrets、镜像仓库及应用发布目标命名空间，再安装。executor 当前依赖 Docker，默认部署带 privileged 权限的 Docker sidecar，也支持连接独立 Docker 主机。详细配置、限制和命令见 [后端部署说明](deploy/helm/aoker-backend/README.md)。
+Kubernetes 使用 `deploy/helm/aoker-backend` chart。先配置数据库、Secrets、镜像仓库及应用发布目标命名空间，再安装。详细配置、限制和命令见 [后端部署说明](deploy/helm/aoker-backend/README.md)。
 
 ## 分发 Skill
 

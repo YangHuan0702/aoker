@@ -10,7 +10,7 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
-SKILL_VERSION = "1.1.0"
+SKILL_VERSION = "1.2.0"
 POLICY_VERSION = 1
 BEGIN = "<!-- aoker:system-build -->"
 END = "<!-- /aoker:system-build -->"

@@ -1,4 +1,4 @@
-// Pipeline for this repository's four backend services.
+// Pipeline for this repository's three backend services.
 // Application repositories still use the separate common-ci job.
 pipeline {
     agent any
@@ -12,7 +12,7 @@ pipeline {
         string(name: 'REGISTRY_PREFIX', defaultValue: '', description: 'Registry host/project, e.g. harbor.example.com/aoker')
         string(name: 'REGISTRY_CREDENTIALS_ID', defaultValue: 'aoker-registry', description: 'Jenkins username/password credential ID')
         string(name: 'IMAGE_TAG', defaultValue: '', description: 'Empty uses the checked-out Git commit')
-        booleanParam(name: 'DEPLOY_TO_K8S', defaultValue: false, description: 'Deploy after pushing all four images; configure values and cluster Secrets first')
+        booleanParam(name: 'DEPLOY_TO_K8S', defaultValue: false, description: 'Deploy after pushing all three images; configure values and cluster Secrets first')
         string(name: 'KUBECONFIG_CREDENTIALS_ID', defaultValue: 'aoker-kubeconfig', description: 'Jenkins secret-file credential containing kubeconfig')
         string(name: 'K8S_NAMESPACE', defaultValue: 'aoker', description: 'Backend namespace')
         string(name: 'RELEASE_NAME', defaultValue: 'aoker', description: 'Helm release name')
@@ -35,7 +35,7 @@ pipeline {
                 sh '''#!/usr/bin/env bash
 set -euo pipefail
 docker run --rm --user "$(id -u):$(id -g)" \
-  --volume "$WORKSPACE:/workspace" --workdir /workspace/backend \
+  --volume "$WORKSPACE:/workspace" --workdir /workspace \
   --env MAVEN_CONFIG=/workspace/.m2-ci \
   maven:3.9.9-eclipse-temurin-21 \
   mvn -B -ntp -Dmaven.repo.local=/workspace/.m2-ci/repository clean verify
@@ -43,11 +43,11 @@ docker run --rm --user "$(id -u):$(id -g)" \
             }
             post {
                 always {
-                    archiveArtifacts artifacts: 'backend/**/target/surefire-reports/*', allowEmptyArchive: true
+                    archiveArtifacts artifacts: '**/target/surefire-reports/*', allowEmptyArchive: true
                 }
             }
         }
-        stage('Build and push four images') {
+        stage('Build and push three images') {
             steps {
                 withCredentials([usernamePassword(credentialsId: params.REGISTRY_CREDENTIALS_ID,
                     usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASSWORD')]) {

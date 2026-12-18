@@ -44,7 +44,7 @@ BASELINE_BY_ID[FRONTEND_DEPLOY_STAGE["id"]] = FRONTEND_DEPLOY_STAGE
 
 
 def ensure_editable(build):
-    if build.get("status") != "BUILDING" or build.get("executorSubmittedAt"):
+    if build.get("status") != "BUILDING" or build.get("pipelineSubmittedAt"):
         raise RuntimeError("该构建已结束或已提交部署；不能重写记录，请创建新的构建；日志仍可追加")
 
 
@@ -371,7 +371,7 @@ def pushed(args):
         raise RuntimeError("buildId 所属应用与项目绑定的 appId 不一致")
     if args.repository_url and build.get("repositoryUrl") and repository_key(args.repository_url) != repository_key(build["repositoryUrl"]):
         raise RuntimeError("部署仓库与本次构建登记的仓库不一致")
-    if not build.get("executorSubmittedAt"):
+    if not build.get("pipelineSubmittedAt"):
         ensure_editable(build)
         verify_ready(build, push_report=True)
     branch = args.branch or build.get("branch") or "main"

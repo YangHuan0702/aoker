@@ -439,7 +439,7 @@ class WorkflowChecks(unittest.TestCase):
 
     def test_completed_or_submitted_build_is_immutable(self):
         build = self.ready()
-        for state in (dict(status="PUBLISHED"), dict(status="BUILDING", executorSubmittedAt="now")):
+        for state in (dict(status="PUBLISHED"), dict(status="BUILDING", pipelineSubmittedAt="now")):
             build.update(state)
             count = len(self.writes)
             with self.assertRaises(RuntimeError):
@@ -448,7 +448,7 @@ class WorkflowChecks(unittest.TestCase):
 
     def test_push_handoff_does_not_patch_frozen_record_on_repeated_report(self):
         build = self.ready()
-        build.update(status="CI_PENDING", executorSubmittedAt="now")
+        build.update(status="CI_PENDING", pipelineSubmittedAt="now")
         count = len(self.writes)
         self.pushed(build)
         self.assertEqual(["POST"], [method for method, _, _ in self.writes[count:]])
