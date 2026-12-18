@@ -1,0 +1,17 @@
+server:
+  port: ${PORT:8090}
+spring:
+  application:
+    name: aoker-executor
+executor:
+  token: ${EXECUTOR_TOKEN:}
+  callback-token: ${EXECUTOR_TOKEN:}
+  docker-host: ${EXECUTOR_DOCKER_HOST:host.docker.internal}
+  service-host: ${EXECUTOR_SERVICE_HOST:host.docker.internal}
+  data-dir: ${EXECUTOR_DATA_DIR:/var/lib/aoker-executor}
+  default-container-port: ${DEFAULT_CONTAINER_PORT:8080}
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info

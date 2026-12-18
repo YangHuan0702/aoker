@@ -9,6 +9,13 @@ spring:
     password: ${DATABASE_PASSWORD:aoker}
     driver-class-name: org.postgresql.Driver
 platform:
+  executor:
+    url: ${EXECUTOR_URL:http://localhost:8090}
+    token: ${EXECUTOR_TOKEN:}
+    api-token: ${PLATFORM_TOKEN:}
+    callback-url: ${EXECUTOR_CALLBACK_URL:http://localhost:8080/api/executor/jobs}
+  gateway:
+    public-base-url: ${GATEWAY_PUBLIC_BASE_URL:http://localhost:8081}
   ci:
     jenkins-url: ${JENKINS_URL:http://124.222.172.18:8080/job/common-ci/build}
     jenkins-token: ${JENKINS_TOKEN:yanghuan}
