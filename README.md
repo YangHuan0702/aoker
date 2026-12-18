@@ -1,6 +1,6 @@
 # AI 中台
 
-AI 中台负责记录应用构建生命周期，并在代码推送后自动触发 Jenkins CI、deploy-server Helm CD 和网关发布。用户电脑上的 Agent 只负责生成代码、自检、推送 Gitee、上报日志和轮询构建状态。
+AI 中台负责记录应用构建生命周期，并在代码推送后自动触发 Jenkins CI、deploy-server Helm CD 和网关发布。用户电脑上的 Agent 负责生成代码、自检、推送 Gitee 和上报 CI 前的日志。推送完成后，Agent 每 5 秒查询中台对应构建记录，等待完成状态。
 
 ## 项目结构
 
@@ -16,12 +16,12 @@ workflow/                         兼容旧分发路径，内容与 skills/build
 ## CI/CD 链路
 
 1. Agent 为前端和后端分别创建独立 Git 仓库，各自调用 `start --system-id <系统标识> --component frontend|backend` 登记应用和构建记录，完成代码生成、自检和 Gitee 推送。
-2. Agent 对两个仓库各自调用 `deploy`，AI 中台分别向 Jenkins 发起远程构建请求，各自追踪 `buildId`、commit、镜像和 Helm release。
+2. Agent 对两个仓库各自调用 `pushed` 上报推送日志和 commit。AI 中台原子保存交接状态，后台自动向 Jenkins 发起构建，各自追踪 `buildId`、commit、镜像和 Helm release。
 3. 每个仓库使用自己的根目录 Dockerfile、依赖文件和 Helm chart。Jenkins JSON 参数为 `GIT_URL`、`GIT_BRANCH`、`GIT_COMMIT`、`APP_NAME`、`IMAGE_TAG`，其中 `APP_NAME` 分别为 `<系统标识>-frontend` 和 `<系统标识>-backend`。
 4. Jenkins 公共任务按 `GIT_COMMIT` 检出指定提交，并执行项目构建与检查。AI 中台查询 Jenkins queue/build 状态，从 Git SCM `lastBuiltRevision.SHA1` 核验实际构建的 commit。CI 成功且提交匹配后自动调用 deploy-server。
-5. deploy-server 执行 `helm upgrade --install`，回传命令入参、出参、退出码、耗时和健康检查结果。失败时按当前状态自动重试，最多 3 次。
+5. deploy-server 执行 `helm upgrade --install`，回传命令入参、出参、退出码、耗时和健康检查结果。失败时保留记录和日志，由用户在中台构建记录中点击“重试失败步骤”。
 6. CD 健康检查通过后，AI 中台分别发布路由并把对应构建置为 `PUBLISHED`。页面使用 `/<系统标识>/`，API 使用 `/<系统标识>/api/`。后端路由优先，剥离系统前缀后保留 `/api/`。
-7. Agent 用 `wait` 每 10 秒查询 `/api/platform/builds/<buildId>`，只有 CI、CD 和网关都成功时才向用户报告发布成功。
+7. Agent 用 `wait` 每 5 秒查询 `/api/platform/builds/<buildId>`，只有 CI、CD 和网关都成功时才向用户报告发布成功。
 
 每次外部接口调用都会写入构建日志。日志保留时间、阶段、请求入参、HTTP 状态、响应体、命令输出、退出码和异常，凭证字段会脱敏。
 
@@ -41,20 +41,25 @@ cd backend && mvn -pl deploy-server spring-boot:run
 
 ## 分发 Skill
 
-将 `skills/build-system/` 目录整体提供给用户的 LLM。首次登记时脚本会将 `appId`、共同的 `systemId` 和当前仓库的 `component` 写入各自根目录的 `.aoker/app.json`，随代码提交。前后端的应用标识分别为 `<systemId>-frontend`、`<systemId>-backend`。维护时在对应仓库运行 `start --existing`，创建该组件的新构建。每个仓库提交代码并保持工作区干净后，分别执行实际自检、推送同一 commit、上报阶段与 TODO，再提交构建。以下命令在应用仓库根目录执行。
+将 `skills/build-system/` 目录整体提供给用户的 LLM。首次登记时脚本会将 `appId`、共同的 `systemId` 和当前仓库的 `component` 写入各自根目录的 `.aoker/app.json`，随代码提交。前后端的应用标识分别为 `<systemId>-frontend`、`<systemId>-backend`。维护时在对应仓库运行 `start --existing`，创建该组件的新构建。每个仓库提交代码并保持工作区干净后，分别执行实际自检，完成 AI 阶段及 TODO，推送同一 commit 并上报推送完成日志，然后等待中台状态。以下命令在应用仓库根目录执行。
 
 ```bash
 WORKFLOW=.trae/skills/system-build/scripts/platform_workflow.py
 python "$WORKFLOW" check --build-id "$BUILD_ID" -- npm run build
-# 按仓库技术栈选择检查命令，完成推送及阶段、TODO 上报后执行部署
-python "$WORKFLOW" deploy --build-id "$BUILD_ID" \
-  --repository-url "$GIT_URL" --branch "$GIT_BRANCH" \
-  --commit "$COMMIT_SHA" --image-tag "$IMAGE_TAG"
-python "$WORKFLOW" wait --build-id "$BUILD_ID" --interval-seconds 10
+# 按仓库技术栈完成自检、AI 阶段与 TODO 后，推送同一个 commit 再上报
+python "$WORKFLOW" pushed --build-id "$BUILD_ID" --commit "$COMMIT_SHA" \
+  --message "代码已推送到远程仓库"
+python "$WORKFLOW" wait --build-id "$BUILD_ID" --interval-seconds 5
 ```
 
-`workflow/` 保留为兼容路径。旧版单仓库绑定仍可使用，使用新版脚本创建的构建通过 deploy 和 wait 完成发布。初次交付完整系统需前后端各自 CI、CD、网关发布成功并完成联调。
+`workflow/` 保留为兼容路径。旧版单仓库绑定仍可使用，新版脚本通过 pushed 交接并用 wait 等待中台发布，旧 deploy 命令兼容为推送完成上报。初次交付完整系统需前后端各自 CI、CD、网关发布成功并完成联调。
 
+
+## 中台失败重试
+
+在构建记录中点击“重试失败步骤”，控制台调用 `POST /api/platform/builds/<buildId>/retry`。CI 失败重新执行 CI，CD 失败复用已通过 CI 的镜像，网关失败继续发布已部署的服务。重试沿用原 buildId、commit 和镜像 tag，历史尝试保留在 pipelineAttempts 中。执行中和已完成的构建拒绝重复重试，开发、自检等 CI 前的失败需修复代码后创建新构建。
+
+推送完成上报为 `POST /api/cicd/builds/<buildId>/pushed`，重复上报相同上下文会返回已有状态。后台依据持久化状态依次处理 `CI_PENDING`、`CI_QUEUED`、`CI_RUNNING`、`CD_QUEUED`、`CD_RUNNING`、`GATEWAY_QUEUED`，完成后为 `PUBLISHED`。失败状态为 `CI_FAILED`、`CD_FAILED`、`GATEWAY_FAILED`。CD 每次尝试携带独立 attemptId，过期回调会被拒绝。
 
 ## 压缩上下文与新会话
 

@@ -59,7 +59,7 @@ class WorkflowChecks(unittest.TestCase):
         return {"buildId": (body or {}).get("buildId", "build-check"), "status": "CI_QUEUED"}
 
     def run_command(self, *args):
-        if args[0] in ("start", "deploy"):
+        if args[0] in ("start", "pushed", "deploy"):
             args = (*args, "--project-dir", str(self.project))
         parsed = workflow.parser().parse_args(args)
         parsed.func(parsed)
@@ -79,10 +79,10 @@ class WorkflowChecks(unittest.TestCase):
         build["checksEvidence"] = {"commit": "b" * 40}
         return build
 
-    def deploy(self, build, *extra):
+    def pushed(self, build, *extra):
         build.setdefault("checksEvidence", {"commit": "b" * 40})
-        self.run_command("deploy", "--build-id", build["id"], "--commit", "b" * 40, *extra)
-        return next(body for method, path, body in reversed(self.writes) if path.endswith("/ci"))
+        self.run_command("pushed", "--build-id", build["id"], "--commit", "b" * 40, *extra)
+        return next(body for method, path, body in reversed(self.writes) if path.endswith("/pushed"))
 
     def start_component(self, component="frontend", *extra):
         self.run_command("start", "--system-id", "report", "--component", component,
@@ -111,15 +111,15 @@ class WorkflowChecks(unittest.TestCase):
                     if stage["phase"] == "AI":
                         stage["status"] = "SUCCESS"
                 build["todos"] = [dict(id="feature", status="DONE")]
-                submissions.append(self.deploy(build, "--image-tag", component + "-v1"))
+                submissions.append(self.pushed(build, "--image-tag", component + "-v1"))
         self.assertEqual({"report"}, {app["systemId"] for app in applications})
         self.assertEqual({"report-backend", "report-frontend"}, {app["id"] for app in applications})
         self.assertEqual(2, len({build["id"] for build in self.builds}))
-        self.assertEqual(["report-backend", "report-frontend"], [item["appName"] for item in submissions])
+        self.assertEqual(["report-backend", "report-frontend"], [item["appId"] for item in submissions])
         self.assertEqual(["report-backend", "report-frontend"], [item["appId"] for item in submissions])
         self.assertEqual(["report", "report"], [item["systemId"] for item in submissions])
         self.assertEqual(["backend-v1", "frontend-v1"], [item["imageTag"] for item in submissions])
-        self.assertNotEqual(submissions[0]["gitUrl"], submissions[1]["gitUrl"])
+        self.assertNotEqual(submissions[0]["repositoryUrl"], submissions[1]["repositoryUrl"])
 
     def test_start_installs_portable_rules_skill_and_hooks(self):
         self.start_component()
@@ -213,8 +213,8 @@ class WorkflowChecks(unittest.TestCase):
         build = self.ready()
         build["checksEvidence"] = {"commit": "c" * 40}
         with self.assertRaisesRegex(RuntimeError, "自检记录"):
-            self.deploy(build)
-        self.assertFalse(any(path.endswith("/ci") for _, path, _ in self.writes))
+            self.pushed(build)
+        self.assertFalse(any(path.endswith("/pushed") for _, path, _ in self.writes))
 
     def test_check_records_real_exit_code_and_committed_revision(self):
         subprocess.run(["git", "init", "-q", "-b", "feature/csv", str(self.project)], check=True)
@@ -308,9 +308,9 @@ class WorkflowChecks(unittest.TestCase):
             if stage["phase"] == "AI":
                 stage["status"] = "SUCCESS"
         build["todos"] = [dict(id="page", status="DONE")]
-        parameters = self.deploy(build)
-        self.assertEqual("report-frontend", parameters["appName"])
-        self.assertEqual("https://gitee.com/team/report-frontend.git", parameters["gitUrl"])
+        parameters = self.pushed(build)
+        self.assertEqual("report-frontend", parameters["appId"])
+        self.assertEqual("https://gitee.com/team/report-frontend.git", parameters["repositoryUrl"])
 
     def test_component_identity_cannot_be_changed(self):
         self.start_component()
@@ -397,7 +397,7 @@ class WorkflowChecks(unittest.TestCase):
         self.binding.write_text('{"appId":"other"}')
         count = len(self.writes)
         with self.assertRaises(RuntimeError):
-            self.deploy(build)
+            self.pushed(build)
         self.assertEqual(count, len(self.writes))
 
     def test_duplicate_id_cannot_overwrite_history(self):
@@ -407,31 +407,34 @@ class WorkflowChecks(unittest.TestCase):
             self.start("--build-id", "build-one")
         self.assertEqual(count, len(self.writes))
 
-    def test_deploy_sends_jenkins_parameters(self):
+    def test_pushed_reports_commit_and_push_log_without_ci_call(self):
         build = self.ready()
-        first = self.deploy(build)
-        self.assertEqual("https://gitee.com/team/demo.git", first["gitUrl"])
-        self.assertEqual("feature/csv", first["gitBranch"])
-        self.assertEqual("Demo", first["appName"])
+        first = self.pushed(build)
+        self.assertEqual("https://gitee.com/team/demo.git", first["repositoryUrl"])
+        self.assertEqual("feature/csv", first["branch"])
+        self.assertEqual("demo", first["appId"])
         self.assertEqual("b" * 40, first["imageTag"])
+        self.assertEqual("b" * 40, first["commit"])
+        self.assertIn("推送", first["message"])
+        self.assertFalse(any(path.endswith("/ci") for _, path, _ in self.writes))
 
     def test_production_requires_explicit_channel_for_feature_branch(self):
         build = self.ready()
-        self.assertEqual("feature/csv", self.deploy(build, "--branch", "feature/csv")["gitBranch"])
+        self.assertEqual("feature/csv", self.pushed(build, "--branch", "feature/csv")["branch"])
 
     def test_deploy_requires_checks_todos_and_final_sha(self):
         build = self.ready()
         build["todos"][0]["status"] = "OPEN"
         with self.assertRaises(RuntimeError):
-            self.deploy(build)
+            self.pushed(build)
         build["todos"][0]["status"] = "DONE"
         build["progress"][0]["status"] = "RUNNING"
         with self.assertRaises(RuntimeError):
-            self.deploy(build)
+            self.pushed(build)
         build["progress"][0]["status"] = "SUCCESS"
         count = len(self.writes)
         with self.assertRaises(RuntimeError):
-            self.deploy(build, "--commit", "")
+            self.pushed(build, "--commit", "")
         self.assertEqual(count, len(self.writes))
 
     def test_completed_or_submitted_build_is_immutable(self):
@@ -440,8 +443,46 @@ class WorkflowChecks(unittest.TestCase):
             build.update(state)
             count = len(self.writes)
             with self.assertRaises(RuntimeError):
-                self.deploy(build)
+                self.run_command("step", "--build-id", build["id"], "--step-id", "requirements", "--status", "SUCCESS")
             self.assertEqual(count, len(self.writes))
+
+    def test_push_handoff_does_not_patch_frozen_record_on_repeated_report(self):
+        build = self.ready()
+        build.update(status="CI_PENDING", executorSubmittedAt="now")
+        count = len(self.writes)
+        self.pushed(build)
+        self.assertEqual(["POST"], [method for method, _, _ in self.writes[count:]])
+        self.assertTrue(self.writes[-1][1].endswith("/pushed"))
+
+    def test_push_report_accepts_push_stage_pending(self):
+        build = self.ready()
+        next(stage for stage in build["progress"] if stage["id"] == "gitee-push")["status"] = "TODO"
+        self.pushed(build)
+        self.assertTrue(self.writes[-1][1].endswith("/pushed"))
+
+    def test_wait_only_reads_build_until_platform_completion(self):
+        build = self.ready()
+        pending = copy.deepcopy(build)
+        pending.update(status="CI_PENDING")
+        published = copy.deepcopy(build)
+        published.update(status="PUBLISHED", ci={"status": "SUCCESS"}, cd={"status": "SUCCESS"})
+        next(stage for stage in published["progress"] if stage["id"] == "gateway-publish")["status"] = "SUCCESS"
+        with patch.object(workflow, "get_build", side_effect=[pending, published]) as get_build, patch.object(workflow.time, "sleep") as sleep:
+            self.run_command("wait", "--build-id", build["id"])
+        self.assertEqual(2, get_build.call_count)
+        sleep.assert_called_once_with(5)
+
+    def test_wait_reports_pipeline_failure_and_platform_retry(self):
+        build = self.ready()
+        for status in ("CI_FAILED", "CD_FAILED", "GATEWAY_FAILED"):
+            build.update(status=status, failure="Test failure")
+            with self.assertRaisesRegex(RuntimeError, "中台构建记录中重试"):
+                self.run_command("wait", "--build-id", build["id"])
+
+    def test_legacy_deploy_alias_only_reports_push(self):
+        build = self.ready()
+        self.run_command("deploy", "--build-id", build["id"], "--commit", "b" * 40)
+        self.assertTrue(self.writes[-1][1].endswith("/pushed"))
 
     def test_log_appends_event_without_replacing_build(self):
         build = self.ready()

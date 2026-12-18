@@ -13,7 +13,7 @@ import java.util.Set;
 public final class BuildWorkflowPolicy {
     public static final int VERSION = 1;
     private static final Set<String> PIPELINE_FIELDS = Set.of("ci", "cd", "executorSubmittedAt", "retryCount",
-            "routeId", "routePath", "publicUrl", "serviceUri", "frontendUrl", "backendUrl", "releasedAt");
+            "pipelineAttempts", "routeId", "routePath", "publicUrl", "serviceUri", "frontendUrl", "backendUrl", "releasedAt");
     private static final Set<String> RELEASE_FIELDS = Set.of("version", "commit", "branch", "url", "publicUrl",
             "frontendUrl", "backendUrl", "routeId", "serviceUri");
 
@@ -42,6 +42,7 @@ public final class BuildWorkflowPolicy {
             for (String stage : requiredStages(build)) {
                 progress.addObject().put("id", stage).put("title", stage).put("phase", "AI").put("status", "TODO");
             }
+            progress.addObject().put("id", "ci-build").put("phase", "PIPELINE").put("status", "TODO");
             progress.addObject().put("id", deploymentStage(build)).put("phase", "PIPELINE").put("status", "TODO");
             progress.addObject().put("id", "gateway-publish").put("phase", "PIPELINE").put("status", "TODO");
         }
@@ -184,7 +185,7 @@ public final class BuildWorkflowPolicy {
     private static boolean pipelineStage(JsonNode stage) {
         String id = stage.path("id").asText();
         return stage.path("phase").asText().equals("PIPELINE")
-                || Set.of("backend-deploy", "frontend-deploy", "gateway-publish").contains(id);
+                || Set.of("ci-build", "backend-deploy", "frontend-deploy", "gateway-publish").contains(id);
     }
 
     private static JsonNode findStage(JsonNode build, String id) {

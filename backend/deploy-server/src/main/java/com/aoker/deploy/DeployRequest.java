@@ -11,4 +11,4 @@ public record DeployRequest(
         @NotBlank String chart,
         @NotBlank @Pattern(regexp = "[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}") String imageTag,
         String callbackUrl,
-        String systemId) {}
+        String systemId, String attemptId) {}

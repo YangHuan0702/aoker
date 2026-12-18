@@ -14,7 +14,7 @@ platform:
     jenkins-token: ${JENKINS_TOKEN:yanghuan}
     api-token: ${PLATFORM_TOKEN:}
     callback-token: ${PLATFORM_CALLBACK_TOKEN:}
-    poll-ms: ${CI_POLL_MS:10000}
+    poll-ms: ${CI_POLL_MS:5000}
   deploy-server:
     url: ${DEPLOY_SERVER_URL:http://localhost:8091}
     token: ${DEPLOY_SERVER_TOKEN:}

@@ -32,6 +32,7 @@ BASELINE_STAGES = [
     {"id": "frontend-build", "title": "构建前端应用", "phase": "AI"},
     {"id": "checks", "title": "运行自检与测试", "phase": "AI"},
     {"id": "gitee-push", "title": "推送代码到 Gitee", "phase": "AI"},
+    {"id": "ci-build", "title": "Jenkins CI 构建", "phase": "PIPELINE"},
     {"id": "backend-deploy", "title": "部署后端应用", "phase": "PIPELINE"},
     {"id": "gateway-publish", "title": "发布网关路由", "phase": "PIPELINE"},
 ]
@@ -47,11 +48,12 @@ def ensure_editable(build):
         raise RuntimeError("该构建已结束或已提交部署；不能重写记录，请创建新的构建；日志仍可追加")
 
 
-def verify_ready(build):
+def verify_ready(build, push_report=False):
     progress = build.get("progress", [])
     missing = [s.get("title", s["id"]) for s in progress if s.get("phase") == "AI"
-               and s.get("status") not in ("SUCCESS", "SKIPPED")]
-    for required in ("checks", "gitee-push"):
+               and s.get("status") not in ("SUCCESS", "SKIPPED")
+               and not (push_report and s.get("id") == "gitee-push")]
+    for required in (("checks",) if push_report else ("checks", "gitee-push")):
         if not any(s.get("id") == required and s.get("status") == "SUCCESS" for s in progress):
             missing.append(BASELINE_BY_ID[required]["title"])
     if missing:
@@ -298,7 +300,7 @@ def update_step(args):
         raise RuntimeError("只有本次无需修改的前/后端构建阶段可以跳过，且必须说明原因")
     if (build.get("component") or build.get("workflowPolicyVersion")) and (
             BASELINE_BY_ID.get(args.step_id, {}).get("phase", args.phase) == "PIPELINE"):
-        raise RuntimeError("流水线阶段由中台更新，请使用 deploy 和 wait")
+        raise RuntimeError("流水线阶段由中台更新，请上报 pushed 后使用 wait")
     progress = build.setdefault("progress", [])
     step = next((item for item in progress if item.get("id") == args.step_id), None)
     title = args.title or BASELINE_BY_ID.get(args.step_id, {}).get("title") or (step or {}).get("title", args.step_id)
@@ -354,7 +356,7 @@ def add_note(args):
     print(f"已记录{ 'TODO' if args.kind == 'todo' else '日志' }：{args.message}")
 
 
-def deploy(args):
+def pushed(args):
     root = project_root(args.project_dir)
     build = get_build(args.build_id)
     local_binding = project_binding(root / ".aoker" / "app.json")
@@ -369,8 +371,9 @@ def deploy(args):
         raise RuntimeError("buildId 所属应用与项目绑定的 appId 不一致")
     if args.repository_url and build.get("repositoryUrl") and repository_key(args.repository_url) != repository_key(build["repositoryUrl"]):
         raise RuntimeError("部署仓库与本次构建登记的仓库不一致")
-    ensure_editable(build)
-    verify_ready(build)
+    if not build.get("executorSubmittedAt"):
+        ensure_editable(build)
+        verify_ready(build, push_report=True)
     branch = args.branch or build.get("branch") or "main"
     repository_url = args.repository_url or build.get("repositoryUrl")
     if not repository_url:
@@ -378,25 +381,27 @@ def deploy(args):
     app_id = build["appId"]
     commit = (args.commit or "").lower()
     if not re.fullmatch(r"[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64}", commit):
-        raise RuntimeError("部署必须通过 --commit 指定已推送的完整 Git commit SHA，不能使用基线 SHA 或浮动分支")
+        raise RuntimeError("推送上报必须通过 --commit 指定已推送的完整 Git commit SHA，不能使用基线 SHA 或浮动分支")
     if build.get("workflowPolicyVersion") and build.get("checksEvidence", {}).get("commit") != commit:
-        raise RuntimeError("自检记录的 commit 与部署 commit 不一致，请提交代码后重新运行 check")
-    build.update(repositoryUrl=repository_url, branch=branch, commit=commit, status="BUILDING", updatedAt=now())
+        raise RuntimeError("自检记录的 commit 与推送 commit 不一致，请提交代码后重新运行 check")
     image_tag = args.image_tag or commit
-    build["imageTag"] = image_tag
-    add_log(build, f"准备触发 Jenkins CI：{branch} @ {commit}，镜像 tag={image_tag}", step_id="ci-trigger")
-    save_build(build)
     parameters = {
-        "gitUrl": repository_url,
-        "gitBranch": branch,
-        "appName": app_id if build.get("component") else build.get("appName", app_id),
+        "commit": commit,
+        "repositoryUrl": repository_url,
+        "branch": branch,
         "imageTag": image_tag,
         "appId": app_id,
+        "message": getattr(args, "message", "代码已推送到远程仓库，等待中台构建"),
     }
     if build.get("systemId"):
         parameters["systemId"] = build["systemId"]
-    result = request("POST", "/api/cicd/builds/" + urllib.parse.quote(args.build_id, safe="") + "/ci", parameters)
+    result = request("POST", "/api/cicd/builds/" + urllib.parse.quote(args.build_id, safe="") + "/pushed", parameters)
     print(json.dumps({**result, "branch": branch, "commit": commit, "imageTag": image_tag}, ensure_ascii=False, indent=2))
+
+
+def deploy(args):
+    """Compatibility alias for clients that previously invoked deploy after pushing."""
+    pushed(args)
 
 
 def wait_for_build(args):
@@ -411,12 +416,12 @@ def wait_for_build(args):
                   f"{event.get('stepId', '-')} {event.get('message', '')}")
         cursor = len(build.get("logs", []))
         status = build.get("status", "")
-        if status in ("PUBLISHED", "SUCCESS", "FAILED") or (status == "CD_FAILED" and build.get("retryCount", 0) >= 3):
+        if status in ("PUBLISHED", "SUCCESS", "FAILED", "CI_FAILED", "CD_FAILED", "GATEWAY_FAILED"):
             print(json.dumps({key: build.get(key) for key in
                               ("id", "appId", "systemId", "component", "status", "repositoryUrl", "branch", "commit", "imageTag", "ci", "cd", "retryCount", "routeId", "frontendUrl", "backendUrl", "publicUrl", "failure")},
                              ensure_ascii=False, indent=2))
-            if status in ("FAILED", "CD_FAILED"):
-                raise RuntimeError(build.get("failure", "部署失败"))
+            if status in ("FAILED", "CI_FAILED", "CD_FAILED", "GATEWAY_FAILED"):
+                raise RuntimeError(build.get("failure", "构建失败") + "；请在中台构建记录中重试失败步骤，之后可继续运行 wait")
             if status in ("PUBLISHED", "SUCCESS") and (build.get("ci", {}).get("status") != "SUCCESS" or build.get("cd", {}).get("status") != "SUCCESS" or not any(step.get("id") == "gateway-publish" and step.get("status") == "SUCCESS" for step in build.get("progress", []))):
                 raise RuntimeError("构建状态与 CI、CD 或网关阶段不一致，请查看中台日志")
             return
@@ -431,9 +436,9 @@ def publish(args):
     ensure_editable(build)
     verify_ready(build)
     if build.get("component") or build.get("workflowPolicyVersion"):
-        raise RuntimeError("当前构建请使用 deploy 和 wait 完成中台 CI/CD 发布")
+        raise RuntimeError("当前构建请上报 pushed 后使用 wait 完成中台 CI/CD 发布")
     if args.branch != "main":
-        raise RuntimeError("外部 publish 仅支持 main 生产发布；按分支部署请使用 deploy")
+        raise RuntimeError("外部 publish 仅支持 main 生产发布；按分支发布请上报 pushed")
     if not re.fullmatch(r"[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64}", args.commit):
         raise RuntimeError("发布必须指定完整 commit SHA")
     progress = {item.get("id"): item for item in build.get("progress", [])}
@@ -523,8 +528,7 @@ def recover(root, build_id=None, session_id="", delivery_required=None):
         scope = {key: value for key, value in binding.items() if key in ("systemId", "appId")}
         builds = request("GET", "/api/platform/builds?" + urllib.parse.urlencode(scope))
         active = [item for item in builds if item.get("branch", "main") == branch
-                  and item.get("status") not in ("PUBLISHED", "SUCCESS", "FAILED")
-                  and not (item.get("status") == "CD_FAILED" and item.get("retryCount", 0) >= 3)]
+                  and item.get("status") not in ("PUBLISHED", "SUCCESS", "FAILED", "CI_FAILED", "CD_FAILED", "GATEWAY_FAILED")]
         if len(active) > 1:
             raise RuntimeError("当前分支存在多个活动构建，请结合任务指定 --build-id "
                                + ", ".join(item["id"] for item in active))
@@ -694,19 +698,21 @@ def parser():
     p.add_argument("--step-id")
     p.set_defaults(func=add_note, kind="log")
 
-    p = commands.add_parser("deploy", help="在 AI 中台触发 Jenkins CI，随后由系统自动执行 CD")
-    p.add_argument("--build-id", required=True)
-    p.add_argument("--project-dir", help="应用项目根目录，用于核对 buildId")
-    p.add_argument("--repository-url")
-    p.add_argument("--branch")
-    p.add_argument("--commit", required=True, help="本次已推送的完整 commit SHA")
-    p.add_argument("--image-tag", default="")
-    p.set_defaults(func=deploy)
+    for name in ("pushed", "deploy"):
+        p = commands.add_parser(name, help="上报代码推送完成并交由中台构建" if name == "pushed" else "兼容旧命令，等同 pushed")
+        p.add_argument("--build-id", required=True)
+        p.add_argument("--project-dir", help="应用项目根目录，用于核对 buildId")
+        p.add_argument("--repository-url")
+        p.add_argument("--branch")
+        p.add_argument("--commit", required=True, help="本次已推送的完整 commit SHA")
+        p.add_argument("--image-tag", default="")
+        p.add_argument("--message", default="代码已推送到远程仓库，等待中台构建")
+        p.set_defaults(func=pushed if name == "pushed" else deploy)
 
     p = commands.add_parser("wait", help="轮询 AI 中台构建记录，直到 CI、CD 和网关发布完成")
     p.add_argument("--build-id", required=True)
     p.add_argument("--timeout-seconds", type=int, default=1800)
-    p.add_argument("--interval-seconds", type=int, default=10)
+    p.add_argument("--interval-seconds", type=int, default=5)
     p.set_defaults(func=wait_for_build)
 
     p = commands.add_parser("todo", help="新增或更新构建 TODO")

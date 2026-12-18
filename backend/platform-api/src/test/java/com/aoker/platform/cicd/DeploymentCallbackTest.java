@@ -20,9 +20,11 @@ class DeploymentCallbackTest {
     private final PlatformRecordMapper records = mock(PlatformRecordMapper.class);
     private final GatewayRouteMapper routes = mock(GatewayRouteMapper.class);
     private final CiCdController controller = new CiCdController(records, mock(JenkinsClient.class),
-            routes, json, new ApplicationIdentity(records, json), "api", "callback");
+            json, new ApplicationIdentity(records, json), "api", "callback");
     private PlatformRecord build = new PlatformRecord("builds", "b1", """
             {"id":"b1","appId":"demo","version":4,"namespace":"staging","status":"CD_RUNNING",
+             "commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+             "ci":{"status":"SUCCESS","verifiedCommit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
              "logs":[{"message":"build started"}]}
             """);
 
@@ -41,6 +43,14 @@ class DeploymentCallbackTest {
         });
     }
 
+    private void publishQueuedGateway() {
+        when(records.findAll("builds")).thenReturn(java.util.List.of(build));
+        var identity = new ApplicationIdentity(records, json);
+        var publisher = new GatewayPublisher(records, routes, json, identity);
+        new CiCdPoller(records, mock(JenkinsClient.class), mock(DeployServerClient.class), json, identity,
+                publisher, mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
+    }
+
     @Test
     void successfulHealthCheckPublishesRouteAndVersionOnceOnReplay() throws Exception {
         when(routes.publishDeployment(any())).thenReturn(1);
@@ -49,6 +59,9 @@ class DeploymentCallbackTest {
                  "request":["helm","status","demo"],"response":{"exitCode":0,"output":"ready"}}
                 """, DeployCallback.class);
         controller.event("b1", "Bearer callback", event);
+        assertEquals("GATEWAY_QUEUED", json.readTree(build.payload()).path("status").asText());
+        verifyNoInteractions(routes);
+        publishQueuedGateway();
         controller.event("b1", "Bearer callback", event);
 
         var route = ArgumentCaptor.forClass(GatewayRoute.class);
@@ -61,7 +74,7 @@ class DeploymentCallbackTest {
         JsonNode saved = json.readTree(build.payload());
         assertEquals("PUBLISHED", saved.path("status").asText());
         assertEquals("SUCCESS", saved.at("/cd/status").asText());
-        assertEquals(2, saved.path("logs").size());
+        assertEquals(3, saved.path("logs").size());
         assertEquals("build started", saved.at("/logs/0/message").asText());
         assertEquals(event.request(), saved.at("/logs/1/request"));
     }
@@ -89,6 +102,9 @@ class DeploymentCallbackTest {
                 {"eventId":"ready","status":"PUBLISHED","stepId":"helm-health","exitCode":0}
                 """, DeployCallback.class);
         controller.event("b1", "Bearer callback", event);
+        assertEquals("GATEWAY_QUEUED", json.readTree(build.payload()).path("status").asText());
+        verifyNoInteractions(routes);
+        publishQueuedGateway();
         controller.event("b1", "Bearer callback", event);
 
         var route = ArgumentCaptor.forClass(GatewayRoute.class);

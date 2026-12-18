@@ -10,7 +10,7 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
-SKILL_VERSION = "1.0.0"
+SKILL_VERSION = "1.1.0"
 POLICY_VERSION = 1
 BEGIN = "<!-- aoker:system-build -->"
 END = "<!-- /aoker:system-build -->"
@@ -24,7 +24,9 @@ RULE = """## AI 中台应用工作流
 有 Hook 提供的 sessionId 时附加 `--session-id <sessionId>`，根据返回的当前构建、阶段、TODO 和错误继续工作。
 多个候选构建时，结合当前任务明确选择 `--build-id`。新变更通过 `start --existing` 创建构建。
 按 Skill 上报实际阶段、TODO 和日志，自检使用 `check` 记录命令结果和 commit。
-发布使用中台 `deploy`、`wait`，以对应 buildId 的 CI、CD 和网关结果判定完成。
+代码推送后使用 `pushed` 上报 commit 和推送日志，随后每 5 秒用 `wait` 读取对应 buildId 的构建记录。
+CI、CD、网关发布和失败重试由中台执行，以对应构建的 CI、CD 和网关结果判定完成。
+后续失败时提示用户在中台构建记录中重试失败步骤，再继续轮询。
 用户明确要求完成发布时，将当前会话通过 `--session-id <sessionId> --delivery-required` 绑定到构建。
 用户暂停发布或缩小任务范围时，执行 `resume --session-id <sessionId> --delivery-optional` 更新完成条件。
 """
@@ -155,8 +157,7 @@ def hook(payload):
             state = read_json(state_path(root, session, recovery.get("branch", "")), {})
             build = recovery.get("build") or {}
             if (state.get("deliveryRequired") and build
-                    and build.get("status") != "FAILED"
-                    and not (build.get("status") == "CD_FAILED" and build.get("retryCount", 0) >= 3)
+                    and build.get("status") not in ("FAILED", "CI_FAILED", "CD_FAILED", "GATEWAY_FAILED")
                     and not build.get("publicationVerified", False)):
                 return {"decision": "block", "reason": "当前会话要求完成发布，请继续处理中台构建。\n" + context}
             return {}

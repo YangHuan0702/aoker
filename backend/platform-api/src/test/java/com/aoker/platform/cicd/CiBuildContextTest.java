@@ -26,7 +26,7 @@ class CiBuildContextTest {
     private final JenkinsClient jenkins = mock(JenkinsClient.class);
     private final GatewayRouteMapper routes = mock(GatewayRouteMapper.class);
     private final ApplicationIdentity identity = new ApplicationIdentity(records, json);
-    private final CiCdController controller = new CiCdController(records, jenkins, routes, json, identity, "api", "callback");
+    private final CiCdController controller = new CiCdController(records, jenkins, json, identity, "api", "callback");
     private static final String REPOSITORY = "https://gitee.com/team/report-backend.git";
     private PlatformRecord build;
 
@@ -128,8 +128,8 @@ class CiBuildContextTest {
             when(records.findAll("builds")).thenReturn(List.of(build));
             when(jenkins.get(anyString())).thenReturn(new JenkinsClient.Result(200, null, response));
             DeployServerClient deploy = mock(DeployServerClient.class);
-            new CiCdPoller(records, jenkins, deploy, json, identity, mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
-            assertEquals("FAILED", json.readTree(build.payload()).path("status").asText());
+            new CiCdPoller(records, jenkins, deploy, json, identity, mock(GatewayPublisher.class), mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
+            assertEquals("CI_FAILED", json.readTree(build.payload()).path("status").asText());
             verifyNoInteractions(deploy);
         }
     }
@@ -147,7 +147,7 @@ class CiBuildContextTest {
         DeployCallback event = json.readValue("{\"status\":\"PUBLISHED\",\"stepId\":\"helm-health\",\"exitCode\":0}", DeployCallback.class);
         assertEquals(HttpStatus.UNAUTHORIZED, assertThrows(ResponseStatusException.class,
                 () -> controller.event("b1", "Bearer api", event)).getStatusCode());
-        var misconfigured = new CiCdController(records, jenkins, routes, json, identity, "same", "same");
+        var misconfigured = new CiCdController(records, jenkins, json, identity, "same", "same");
         assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
                 () -> misconfigured.event("b1", "Bearer same", event)).getStatusCode());
     }
@@ -165,7 +165,7 @@ class CiBuildContextTest {
         when(records.findAll("builds")).thenReturn(List.of(snapshot));
         DeployServerClient deploy = mock(DeployServerClient.class);
 
-        new CiCdPoller(records, jenkins, deploy, json, identity,
+        new CiCdPoller(records, jenkins, deploy, json, identity, mock(GatewayPublisher.class),
                 mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
 
         verify(records).lockOne("builds", "b1");
@@ -208,7 +208,9 @@ class CiBuildContextTest {
         when(jenkins.get(anyString())).thenReturn(new JenkinsClient.Result(200, null, "{\"building\":false,\"result\":\"SUCCESS\",\"actions\":[{\"lastBuiltRevision\":{\"SHA1\":\"" + "a".repeat(40) + "\"}}]}"));
         DeployServerClient deploy = mock(DeployServerClient.class);
         when(deploy.deploy(anyMap())).thenReturn(new DeployServerClient.Result(202, "accepted"));
-        new CiCdPoller(records, jenkins, deploy, json, identity, mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
+        new CiCdPoller(records, jenkins, deploy, json, identity, mock(GatewayPublisher.class), mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
+        assertEquals("CD_QUEUED", json.readTree(build.payload()).path("status").asText());
+        new CiCdPoller(records, jenkins, deploy, json, identity, mock(GatewayPublisher.class), mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
         @SuppressWarnings("unchecked")
         ArgumentCaptor<Map<String, Object>> payload = ArgumentCaptor.forClass(Map.class);
         verify(deploy).deploy(payload.capture());
