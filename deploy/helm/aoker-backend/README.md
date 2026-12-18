@@ -10,7 +10,7 @@
 
 ## 构建和推送
 
-以下命令从本仓库根目录执行。后端三个 Dockerfile 都使用仓库根目录作为上下文，每个只编译对应模块，使用 Docker BuildKit 的 Maven 缓存复用依赖。
+以下命令从仓库根目录执行。每个后端 Dockerfile 只复制对应服务已打包的 JAR 并启动 Java，不安装 Helm 或编译工具。先构建 JAR，再分别从服务目录构建镜像：
 
 ```bash
 export REGISTRY_PREFIX=harbor.example.com/aoker
@@ -21,7 +21,7 @@ mvn clean verify
 bash ci/build-backend-images.sh
 ```
 
-只重建指定服务可执行 `bash ci/build-backend-images.sh gateway deploy-server`。默认构建全部三个。`PUSH_IMAGES=false` 时只在本地构建。
+镜像脚本使用已打包的 JAR，构建前先检查所有所选服务的产物是否存在。只构建指定服务可执行 `bash ci/build-backend-images.sh gateway deploy-server`。默认构建全部三个。`PUSH_IMAGES=false` 时只在本地构建。
 
 ## 集群配置
 
@@ -53,7 +53,7 @@ chart 将 API 的 deploy-server、回调地址和 gateway 的控制面地址配�
 
 deploy-server 使用独立 ServiceAccount 和目标命名空间内的 Role/RoleBinding。`deployServer.targetNamespaces` 列出允许发布应用的命名空间，默认 `aoker-apps`；应用登记时填写相同的 namespace。已有命名空间请配置 `create: false`。chart 创建的目标命名空间带保留标记，卸载后端时不会自动删除业务命名空间。
 
-应用发布需要的 Deployment、Service、Ingress、Job、ConfigMap、Secret、PVC 等权限仅限这些命名空间；不授予集群管理员权限。应用 chart 若还包含 CRD、Namespace 或 RBAC 对象，需要运维另行预置相关资源。chart 设置 `DEPLOY_CREATE_NAMESPACE=false`，避免发布时需要创建集群级命名空间的权限；本地运行仍默认支持自动创建命名空间。
+deploy-server 的发布功能需要 Helm CLI。Kubernetes chart 通过 `deployServer.helmImage` 指定的 init 容器将其复制到共享临时卷；Compose 通过 `HELM_BINARY_PATH` 挂载同架构的 Linux Helm 3 可执行文件。应用镜像仅包含 Java 和 JAR。应用发布需要的 Deployment、Service、Ingress、Job、ConfigMap、Secret、PVC 等权限仅限这些命名空间；不授予集群管理员权限。应用 chart 若还包含 CRD、Namespace 或 RBAC 对象，需要运维另行预置相关资源。chart 设置 `DEPLOY_CREATE_NAMESPACE=false`，避免发布时需要创建集群级命名空间的权限；本地运行仍默认支持自动创建命名空间。
 
 应用的 Helm chart 必须在 deploy-server 容器内可读。可使用 `oci://registry.example.com/charts/app`，或把本地 chart 放到共享 PVC，并设置 `deployServer.chartsClaim` 挂载到 `/charts`，应用登记使用该路径。Jenkins 工作区中的 `./deploy/helm` 不会自动出现在另一个 Pod 内。OCI 私有仓库的 Helm 凭据、业务镜像拉取凭据也需要在对应容器和目标命名空间配置。
 
@@ -96,11 +96,11 @@ Jenkins 执行节点需要 Bash、Git、启用 BuildKit 的 Docker 引擎；启�
 - `K8S_NAMESPACE` / `RELEASE_NAME`：默认都是 `aoker`。
 - `VALUES_FILE`：仓库内的集群配置路径；不要直接使用未修改的示例文件。
 
-流水线先执行所有模块的 `clean verify`，再分别构建和推送三个镜像，最后可选执行 `helm upgrade --install` 并等待就绪。任一步骤失败会保留原始命令输出和退出码，Maven 测试报告作为 Jenkins 构件归档。
+流水线先执行所有模块的 `clean verify`，再分别构建和推送三个镜像，最后可选执行 `helm upgrade --install` 并等待就绪。任一步骤失败会保留原始命令输出和退出码，Maven 测试报告作为 Jenkins 构件归档。Dockerfile 只包含 Java 运行时和服务 JAR；Kubernetes chart 使用 `deployServer.helmImage` 指定独立 Helm 工具容器，并将 Helm CLI 放入 deploy-server Pod 的共享临时卷。
 
 ## 从旧版本升级
 
-项目目录已调整为根目录的 `platform-api/`、`gateway/`、`deploy-server/`，前端目录为 `ai-center-web/`。在仓库根目录执行 `mvn clean verify`，后端 Docker 构建上下文也使用仓库根目录。
+项目目录已调整为根目录的 `platform-api/`、`gateway/`、`deploy-server/`，前端目录为 `ai-center-web/`。在仓库根目录执行 `mvn clean verify`，Docker 构建上下文为各服务自己的目录。
 
 旧 Docker executor 服务、`/api/executor/jobs` 接口及 Docker-in-Docker 配置已移除。升级前结束旧 executor 的执行任务；旧 Docker 部署的业务容器不会自动迁移到 Kubernetes，需要重新走 Jenkins → deploy-server → Helm 发布。移除自定义 values 中旧服务的配置，并使用本版本 values 升级，避免沿用 `--reuse-values`。Helm 会删除同一 release 中被移除的旧 Deployment 和 Service，其他方式安装的旧服务需自行下线。
 

@@ -34,6 +34,15 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if eq $name "deploy-server" }}
+      initContainers:
+        - name: install-helm
+          image: {{ $.Values.deployServer.helmImage | quote }}
+          command: ["/bin/sh", "-c", "cp /usr/bin/helm /tools/helm && chmod 0555 /tools/helm"]
+          volumeMounts:
+            - name: helm-tools
+              mountPath: /tools
+      {{- end }}
       containers:
         - name: {{ $name }}
           image: {{ include "aoker.image" (dict "root" $ "service" $service) | quote }}
@@ -60,6 +69,8 @@ spec:
             {{- else if eq $name "deploy-server" }}
             - name: DEPLOY_CREATE_NAMESPACE
               value: "false"
+            - name: HELM_BINARY
+              value: /tools/helm
             {{- range $key := list "DEPLOY_SERVER_TOKEN" "PLATFORM_CALLBACK_TOKEN" }}
             - name: {{ $key }}
               valueFrom:
@@ -88,8 +99,12 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml ($service.resources | default $.Values.resources) | nindent 12 }}
-          {{- if or (and (eq $name "deploy-server") $.Values.deployServer.chartsClaim) $service.extraVolumeMounts }}
+          {{- if or (eq $name "deploy-server") $service.extraVolumeMounts }}
           volumeMounts:
+            {{- if eq $name "deploy-server" }}
+            - name: helm-tools
+              mountPath: /tools
+            {{- end }}
             {{- if and (eq $name "deploy-server") $.Values.deployServer.chartsClaim }}
             - name: application-charts
               mountPath: /charts
@@ -99,8 +114,12 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           {{- end }}
-      {{- if or (and (eq $name "deploy-server") $.Values.deployServer.chartsClaim) $service.extraVolumes }}
+      {{- if or (eq $name "deploy-server") $service.extraVolumes }}
       volumes:
+        {{- if eq $name "deploy-server" }}
+        - name: helm-tools
+          emptyDir: {}
+        {{- end }}
         {{- if and (eq $name "deploy-server") $.Values.deployServer.chartsClaim }}
         - name: application-charts
           persistentVolumeClaim:

@@ -54,12 +54,12 @@ mvn -pl gateway spring-boot:run
 
 在仓库根目录运行 `mvn test` 可执行平台回归测试，覆盖系统与应用归属校验、查询筛选、身份更新保护、独立部署入参、回调重放和路由发布。
 
-Jenkins 构建本仓库镜像时，后端 Dockerfile 使用仓库根目录作为构建上下文，前端使用 `ai-center-web/`。以下命令从仓库根目录执行：
+后端 Dockerfile 只复制各自已打包的 JAR 并启动 Java 服务。先在仓库根目录执行 `mvn clean package -DskipTests`，再用各服务目录作为构建上下文；deploy-server 运行时的 Helm 工具由 Kubernetes chart 单独提供，不放在应用镜像里。以下命令从仓库根目录执行：
 
 ```bash
-docker build -f platform-api/Dockerfile -t aoker-platform-api:ci .
-docker build -f gateway/Dockerfile -t aoker-gateway:ci .
-docker build -f deploy-server/Dockerfile -t aoker-deploy-server:ci .
+docker build -f platform-api/Dockerfile -t aoker-platform-api:ci platform-api
+docker build -f gateway/Dockerfile -t aoker-gateway:ci gateway
+docker build -f deploy-server/Dockerfile -t aoker-deploy-server:ci deploy-server
 docker build -f ai-center-web/Dockerfile -t aoker-ai-center-web:ci ai-center-web
 ```
 

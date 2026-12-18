@@ -25,10 +25,20 @@ for module in "${modules[@]}"; do
         *) echo "Unknown backend module: $module" >&2; exit 2 ;;
     esac
 done
+
+# Maven packaging runs before this script, including the Jenkins verification stage.
+# Check all artifacts before building or pushing any image.
+for module in "${modules[@]}"; do
+    if [[ ! -f "$repo_dir/$module/target/$module-0.1.0.jar" ]]; then
+        echo "Missing JAR for $module; run mvn clean package from the repository root first" >&2
+        exit 2
+    fi
+done
+
 for module in "${modules[@]}"; do
     image="$REGISTRY_PREFIX/aoker-$module:$IMAGE_TAG"
     echo "Building $module -> $image"
-    docker build --pull --file "$repo_dir/$module/Dockerfile" --tag "$image" "$repo_dir"
+    docker build --pull --file "$repo_dir/$module/Dockerfile" --tag "$image" "$repo_dir/$module"
     if [[ "$PUSH_IMAGES" == true ]]; then
         docker push "$image"
     fi

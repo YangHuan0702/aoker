@@ -1,0 +1,4 @@
+*
+!Dockerfile
+!target/
+!target/deploy-server-0.1.0.jar
