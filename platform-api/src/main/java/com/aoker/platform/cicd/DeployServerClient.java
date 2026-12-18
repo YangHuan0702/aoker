@@ -9,7 +9,7 @@ import org.springframework.web.client.RestClient;
 public class DeployServerClient {
     private final RestClient http; private final String baseUrl; private final String token; private final String agentToken;
     public DeployServerClient(RestClient.Builder builder,
-                              @Value("${platform.deploy-server.url:http://localhost:8091}") String baseUrl,
+                              @Value("${platform.deploy-server.url:http://43.136.81.102:8091}") String baseUrl,
                               @Value("${platform.deploy-server.token:${DEPLOY_SERVER_TOKEN:}}") String token,
                               @Value("${platform.ci.api-token:${PLATFORM_TOKEN:}}") String agentToken) {
         this.http=builder.build(); this.baseUrl=baseUrl.replaceAll("/$", ""); this.token=token; this.agentToken=agentToken;

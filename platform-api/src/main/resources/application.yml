@@ -16,7 +16,7 @@ platform:
     callback-token: ${PLATFORM_CALLBACK_TOKEN:}
     poll-ms: ${CI_POLL_MS:5000}
   deploy-server:
-    url: ${DEPLOY_SERVER_URL:http://localhost:8091}
+    url: ${DEPLOY_SERVER_URL:http://43.136.81.102:8091}
     token: ${DEPLOY_SERVER_TOKEN:}
 mybatis:
   configuration:
