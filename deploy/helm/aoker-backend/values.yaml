@@ -1,0 +1,110 @@
+global:
+  imageRegistry: ""
+  imageTag: "0.1.0"
+  imagePullPolicy: IfNotPresent
+  imagePullSecrets: []
+
+# Pre-create this Secret in the backend namespace. See README.md for its keys.
+existingSecret: aoker-backend-secrets
+
+database:
+  url: jdbc:postgresql://postgresql:5432/aoker
+  username: aoker
+jenkins:
+  url: https://jenkins.example.com/job/common-ci/build
+# Public address used in published application links.
+gatewayPublicBaseUrl: https://apps.example.com
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 768Mi
+
+# Deploy one backend release per namespace; the Service names also work with
+# the existing frontend nginx upstream (platform-api:8080).
+services:
+  platform-api:
+    enabled: true
+    replicas: 1
+    serviceName: platform-api
+    image: {repository: aoker-platform-api, tag: ""}
+    service: {type: ClusterIP, port: 8080}
+    extraEnv: []
+    extraVolumes: []
+    extraVolumeMounts: []
+    resources: {}
+  gateway:
+    enabled: true
+    replicas: 1
+    serviceName: gateway
+    image: {repository: aoker-gateway, tag: ""}
+    service: {type: ClusterIP, port: 8081}
+    extraEnv: []
+    extraVolumes: []
+    extraVolumeMounts: []
+    resources: {}
+  executor:
+    enabled: true
+    replicas: 1
+    serviceName: executor
+    image: {repository: aoker-executor, tag: ""}
+    service: {type: ClusterIP, port: 8090}
+    extraEnv: []
+    extraVolumes: []
+    extraVolumeMounts: []
+    resources: {}
+  deploy-server:
+    enabled: true
+    replicas: 1
+    serviceName: deploy-server
+    image: {repository: aoker-deploy-server, tag: ""}
+    service: {type: ClusterIP, port: 8091}
+    extraEnv: []
+    extraVolumes: []
+    extraVolumeMounts: []
+    resources: {}
+
+executor:
+  # dind uses a private Unix socket shared only within the executor Pod.
+  # It requires permission to run a privileged container.
+  docker:
+    mode: dind
+    image: docker:27.5.1-dind
+    resources:
+      requests: {cpu: 250m, memory: 512Mi}
+      limits: {cpu: "2", memory: 2Gi}
+    # Used with mode: external; provision Docker TLS credentials with extraVolumes.
+    host: ""
+    healthcheckHost: ""
+    serviceHost: ""
+  # Working clones are temporary; this is not a durable application runtime.
+  workVolume: {emptyDir: {}}
+  dockerVolume: {emptyDir: {}}
+
+deployServer:
+  serviceAccount:
+    create: true
+    name: ""
+  rbac:
+    create: true
+  # App charts may deploy resources only in these namespaces by default.
+  targetNamespaces:
+    - name: aoker-apps
+      create: true
+  # For local application Helm charts, mount a pre-populated PVC at /charts.
+  # OCI chart URLs work without this volume.
+  chartsClaim: ""
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: apps.example.com
+  tls: []
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

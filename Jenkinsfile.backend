@@ -1,0 +1,85 @@
+// Pipeline for this repository's four backend services.
+// Application repositories still use the separate common-ci job.
+pipeline {
+    agent any
+    options {
+        timeout(time: 60, unit: 'MINUTES')
+        timestamps()
+        disableConcurrentBuilds()
+        skipDefaultCheckout(true)
+    }
+    parameters {
+        string(name: 'REGISTRY_PREFIX', defaultValue: '', description: 'Registry host/project, e.g. harbor.example.com/aoker')
+        string(name: 'REGISTRY_CREDENTIALS_ID', defaultValue: 'aoker-registry', description: 'Jenkins username/password credential ID')
+        string(name: 'IMAGE_TAG', defaultValue: '', description: 'Empty uses the checked-out Git commit')
+        booleanParam(name: 'DEPLOY_TO_K8S', defaultValue: false, description: 'Deploy after pushing all four images; configure values and cluster Secrets first')
+        string(name: 'KUBECONFIG_CREDENTIALS_ID', defaultValue: 'aoker-kubeconfig', description: 'Jenkins secret-file credential containing kubeconfig')
+        string(name: 'K8S_NAMESPACE', defaultValue: 'aoker', description: 'Backend namespace')
+        string(name: 'RELEASE_NAME', defaultValue: 'aoker', description: 'Helm release name')
+        string(name: 'VALUES_FILE', defaultValue: 'deploy/helm/aoker-backend/values.example.yaml', description: 'Cluster-specific values file in this checkout')
+    }
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.BACKEND_IMAGE_TAG = params.IMAGE_TAG.trim() ?: sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                    if (!params.REGISTRY_PREFIX.trim()) {
+                        error('REGISTRY_PREFIX is required, e.g. harbor.example.com/aoker')
+                    }
+                }
+            }
+        }
+        stage('Verify all backend modules') {
+            steps {
+                sh '''#!/usr/bin/env bash
+set -euo pipefail
+docker run --rm --user "$(id -u):$(id -g)" \
+  --volume "$WORKSPACE:/workspace" --workdir /workspace/backend \
+  --env MAVEN_CONFIG=/workspace/.m2-ci \
+  maven:3.9.9-eclipse-temurin-21 \
+  mvn -B -ntp -Dmaven.repo.local=/workspace/.m2-ci/repository clean verify
+'''
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'backend/**/target/surefire-reports/*', allowEmptyArchive: true
+                }
+            }
+        }
+        stage('Build and push four images') {
+            steps {
+                withCredentials([usernamePassword(credentialsId: params.REGISTRY_CREDENTIALS_ID,
+                    usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASSWORD')]) {
+                    sh '''#!/usr/bin/env bash
+set -euo pipefail
+set +x
+export DOCKER_CONFIG="$(mktemp -d)"
+trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+registry_host="${REGISTRY_PREFIX%%/*}"
+printf '%s' "$REGISTRY_PASSWORD" | docker login "$registry_host" --username "$REGISTRY_USER" --password-stdin
+export IMAGE_TAG="$BACKEND_IMAGE_TAG"
+export PUSH_IMAGES=true
+bash ci/build-backend-images.sh
+'''
+                }
+            }
+        }
+        stage('Deploy backend to Kubernetes') {
+            when { expression { params.DEPLOY_TO_K8S } }
+            steps {
+                withCredentials([file(credentialsId: params.KUBECONFIG_CREDENTIALS_ID, variable: 'KUBECONFIG')]) {
+                    sh '''#!/usr/bin/env bash
+set -euo pipefail
+helm lint deploy/helm/aoker-backend --values "$VALUES_FILE"
+helm upgrade --install "$RELEASE_NAME" deploy/helm/aoker-backend \
+  --namespace "$K8S_NAMESPACE" --create-namespace --values "$VALUES_FILE" \
+  --set-string global.imageRegistry="${REGISTRY_PREFIX%/}" \
+  --set-string global.imageTag="$BACKEND_IMAGE_TAG" \
+  --atomic --wait --timeout 10m
+'''
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "aoker.name" . }}-backend
+  labels:
+    {{- include "aoker.labels" . | nindent 4 }}
+data:
+  DATABASE_URL: {{ .Values.database.url | quote }}
+  DATABASE_USER: {{ .Values.database.username | quote }}
+  JENKINS_URL: {{ .Values.jenkins.url | quote }}
+  DEPLOY_SERVER_URL: {{ include "aoker.url" (dict "root" . "component" "deploy-server") | quote }}
+  EXECUTOR_URL: {{ include "aoker.url" (dict "root" . "component" "executor") | quote }}
+  EXECUTOR_CALLBACK_URL: {{ printf "%s/api/executor/jobs" (include "aoker.url" (dict "root" . "component" "platform-api")) | quote }}
+  PLATFORM_CALLBACK_BASE_URL: {{ include "aoker.url" (dict "root" . "component" "platform-api") | quote }}
+  GATEWAY_PUBLIC_BASE_URL: {{ .Values.gatewayPublicBaseUrl | quote }}
