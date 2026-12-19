@@ -107,7 +107,8 @@ def git_value(directory, *args):
 
 def project_root(directory):
     if directory:
-        root = Path(directory).resolve(strict=True)
+        root = Path(directory).expanduser().resolve()
+        root.mkdir(parents=True, exist_ok=True)
         if not root.is_dir():
             raise RuntimeError("--project-dir 必须指向应用的项目目录")
         return root
@@ -134,7 +135,7 @@ def validate_component(system_id, component, app_id):
     if app_id != f"{system_id}-{component}":
         raise RuntimeError("分离仓库的 appId 必须为 <systemId>-<component>")
     if len(app_id) > 53:
-        raise RuntimeError("分离仓库的 appId 长度不能超过 Helm release 的 53 字符限制")
+        raise RuntimeError("分离仓库的 appId 长度不能超过 应用标识的 53 字符限制")
 
 
 def bind_app(path, app_id, system_id=None, component=None):
@@ -254,6 +255,87 @@ def generated_system_id(root, apps):
     raise RuntimeError("自动生成系统标识多次冲突，请重试")
 
 
+def workspace_key(root):
+    return re.sub(r"-(frontend|backend)$", "", root.name.lower())
+
+
+def workspace_identity_path(root):
+    digest = __import__("hashlib").sha256(str(root.parent.resolve()).encode()).hexdigest()
+    config_root = Path(os.getenv("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return config_root / "aoker" / "workspaces" / (digest + ".json")
+
+
+def workspace_system_id(root):
+    state = read_json(workspace_identity_path(root), {})
+    return state.get(workspace_key(root), "") if isinstance(state, dict) else ""
+
+
+def save_workspace_system_id(root, system_id):
+    from project_guard import atomic_write
+    path = workspace_identity_path(root)
+    state = read_json(path, {})
+    if not isinstance(state, dict):
+        state = {}
+    state[workspace_key(root)] = system_id
+    atomic_write(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+
+
+def scaffold_project(root, component, app_id, system_id, name, database=None):
+    """Copy the built-in platform stack into a new or empty application directory."""
+    if not component:
+        return []
+    marker = root / ".aoker/local/template.json"
+    database = database or {}
+    if marker.exists():
+        example = root / ".env.example"
+        if component == "backend" and example.exists() and database:
+            example.write_text(
+                "# Provisioned on the platform PostgreSQL service.\n"
+                f"DATABASE_URL={database.get('databaseUrl', '')}\n"
+                f"DATABASE_USER={database.get('databaseUser', 'aoker')}\n"
+                "# DATABASE_PASSWORD is supplied by the runtime secret store.\n",
+                encoding="utf-8")
+        return []
+    meaningful = [path for path in root.iterdir()
+                  if path.name not in {".aoker", ".trae", ".git", "AGENTS.md", ".gitignore"}]
+    if meaningful:
+        return []
+    template_name = "frontend-react-vite" if component == "frontend" else "backend-spring-boot"
+    source = Path(__file__).resolve().parents[1] / "templates" / template_name
+    if not source.is_dir():
+        raise RuntimeError(f"缺少内置项目模板：{template_name}")
+    values = {
+        "__APP_ID__": app_id,
+        "__SYSTEM_ID__": system_id,
+        "__APP_NAME__": name,
+        "__PATH_PREFIX__": "/" + system_id,
+        "__PATH_SEGMENT__": system_id,
+        "__DATABASE_NAME__": database.get("databaseName", "app_" + system_id.replace("-", "_")),
+        "__DATABASE_URL__": database.get("databaseUrl", "jdbc:postgresql://localhost:5432/app_" + system_id.replace("-", "_")),
+        "__DATABASE_URL_DOCKER__": database.get("databaseUrl", "jdbc:postgresql://host.docker.internal:5432/app_" + system_id.replace("-", "_")),
+        "__DATABASE_USER__": database.get("databaseUser", "aoker"),
+        "__BACKEND_DIR__": root.parent.name + "-backend",
+    }
+    for item in source.rglob("*"):
+        relative = item.relative_to(source)
+        target = root / relative
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        content = item.read_text(encoding="utf-8")
+        for key, value in values.items():
+            content = content.replace(key, value)
+        if relative.as_posix() == ".env.example":
+            content = content.replace("DATABASE_URL=", "DATABASE_URL=")
+        target.write_text(content, encoding="utf-8")
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({"template": template_name, "appId": app_id,
+                                  "systemId": system_id, "version": 1}, indent=2) + "\n",
+                      encoding="utf-8")
+    return [str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()]
+
+
 def start(args):
     root = project_root(args.project_dir)
     binding = root / ".aoker" / "app.json"
@@ -281,7 +363,9 @@ def start(args):
         repo = urllib.parse.urlunsplit((parsed_repo.scheme, parsed_repo.netloc.rsplit("@", 1)[-1], parsed_repo.path, "", ""))
     apps = request("GET", "/api/platform/apps")
     if component and not system_id and not (bound_id or args.existing):
-        system_id = generated_system_id(root, apps)
+        system_id = workspace_system_id(root) or generated_system_id(root, apps)
+    if system_id and component and not (bound_id or args.existing):
+        save_workspace_system_id(root, system_id)
     app_id = bound_id or args.app_id or (f"{system_id}-{component}" if system_id and component else None)
     if not bound_id and repo:
         matches = [a["id"] for a in apps if a.get("repositoryUrl") and
@@ -343,11 +427,12 @@ def start(args):
     # Infrastructure belongs to the platform. Legacy CLI flags remain optional
     # for existing automation; normal Agent registration only supplies PathPrefix.
     deployment = {key: value for key, value in {
-        "helmChart": args.helm_chart or registration.get("helmChart"),
         "namespace": args.namespace or registration.get("namespace"),
         "gatewayHost": registration.get("gatewayHost"),
+        **{key: registration.get(key) for key in ("harborHost", "harborProject", "replicas", "containerPort", "servicePort")},
     }.items() if value}
     path_prefix = "/" + (system_id or app_id)
+    template_files = scaffold_project(root, component, app_id, system_id, name)
     installed = install_project(root, API)
     if not existing and component and not repository_url:
         from project_guard import atomic_write
@@ -359,9 +444,15 @@ def start(args):
         repository_url = created["repositoryUrl"]
         if owner == "workflow-agent":
             owner = created["owner"]
+    database = {}
+    if system_id and component:
+        database = request("POST", "/api/platform/databases/" + urllib.parse.quote(system_id, safe="")) or {}
+        if component == "backend":
+            scaffold_project(root, component, app_id, system_id, name, database)
     app = {
         **identity,
         **deployment,
+        **database,
         "pathPrefix": path_prefix,
         "id": app_id, "name": name, "owner": owner,
         "department": department, "description": args.description,
@@ -370,11 +461,14 @@ def start(args):
     }
     if not existing:
         request("POST", "/api/platform/apps", app)
+    elif database and any(registration.get(key) != value for key, value in database.items()):
+        request("PATCH", "/api/platform/apps/" + urllib.parse.quote(app_id, safe=""), database)
     if not bound_id:
         bind_app(binding, app_id, system_id, component)
     build = {
         **identity,
         **deployment,
+        **database,
         "pathPrefix": path_prefix,
         "id": build_id, "appId": app_id, "appName": name,
         "workflowPolicyVersion": POLICY_VERSION, "skillVersion": SKILL_VERSION,
@@ -395,6 +489,7 @@ def start(args):
                 "deliveryRequired": args.delivery_required, "updatedAt": now()})
     print(json.dumps({**identity, "appId": app_id, "buildId": build_id, "status": "BUILDING",
                       "name": name, "pathPrefix": path_prefix, "repositoryUrl": repository_url,
+                      "database": database, "templateFiles": template_files,
                       "buildType": build["buildType"], "bindingFile": str(binding),
                       "appStatus": registration.get("status") if existing else "BUILDING",
                       "installedFiles": installed, "skillVersion": SKILL_VERSION,

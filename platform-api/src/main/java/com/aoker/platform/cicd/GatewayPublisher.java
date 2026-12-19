@@ -49,7 +49,7 @@ public class GatewayPublisher {
         }
         String routePath = pathPrefix + (backend ? "/api/**" : "/**");
         String host = build.path("gatewayHost").asText(systemId + ".apps.local");
-        String uri = "http://" + appId + "." + build.path("namespace").asText("default") + ".svc:80";
+        String uri = "http://" + appId + "." + build.path("namespace").asText("default") + ".svc:" + build.path("servicePort").asInt(80);
         GatewayRoute route = new GatewayRoute(routeId, host, routePath, uri, backend ? 5 : 10,
                 true, true, 100, 2, true, "PUBLISHED", build.path("owner").asText("platform"), 1);
         if (routes.publishDeployment(route) == 0) {
@@ -69,8 +69,9 @@ public class GatewayPublisher {
             String addressField = backend ? "backendUrl" : "frontendUrl";
             build.put(addressField, publicUrl);
             appPatch.put(addressField, publicUrl).put("systemId", systemId).put("component", component)
-                    .put("helmChart", build.path("helmChart").asText("./deploy/helm"))
-                    .put("namespace", build.path("namespace").asText("default")).put("gatewayHost", host);
+                    .put("namespace", build.path("namespace").asText("default")).put("gatewayHost", host)
+                    .put("containerPort", build.path("containerPort").asInt(backend ? 8080 : 80))
+                    .put("servicePort", build.path("servicePort").asInt(80));
             String deployStep = backend ? "backend-deploy" : "frontend-deploy";
             PipelineSupport.step(build, deployStep, backend ? "部署后端应用" : "部署前端应用")
                     .put("status", "SUCCESS").put("completedAt", Instant.now().toString());

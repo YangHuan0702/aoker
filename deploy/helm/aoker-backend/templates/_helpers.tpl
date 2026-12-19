@@ -28,7 +28,3 @@ http://{{ include "aoker.serviceName" . }}:{{ $service.service.port }}
 {{ printf "%s:%s" $image.repository $tag }}
 {{- end -}}
 {{- end -}}
-
-{{- define "aoker.deployServiceAccount" -}}
-{{- .Values.deployServer.serviceAccount.name | default (printf "%s-deploy-server" (include "aoker.name" .)) -}}
-{{- end -}}

@@ -1,19 +1,21 @@
 package com.aoker.platform.cicd;
 
 import com.aoker.platform.records.ApplicationIdentity;
+import com.aoker.platform.records.BuildWorkflowPolicy;
 import com.aoker.platform.records.PlatformRecord;
 import com.aoker.platform.records.PlatformRecordMapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -21,18 +23,18 @@ import java.util.Set;
 public class CiCdPoller {
     private final PlatformRecordMapper records;
     private final JenkinsClient jenkins;
-    private final DeployServerClient deploy;
+    private final CdParameters cdParameters;
     private final ObjectMapper json;
     private final ApplicationIdentity identity;
     private final GatewayPublisher publisher;
     private final TransactionTemplate transactions;
 
-    public CiCdPoller(PlatformRecordMapper records, JenkinsClient jenkins, DeployServerClient deploy,
+    public CiCdPoller(PlatformRecordMapper records, JenkinsClient jenkins, CdParameters cdParameters,
                       ObjectMapper json, ApplicationIdentity identity, GatewayPublisher publisher,
                       PlatformTransactionManager transactionManager) {
         this.records = records;
         this.jenkins = jenkins;
-        this.deploy = deploy;
+        this.cdParameters = cdParameters;
         this.json = json;
         this.identity = identity;
         this.publisher = publisher;
@@ -43,7 +45,7 @@ public class CiCdPoller {
     public void poll() {
         for (PlatformRecord row : records.findAll("builds")) {
             try {
-                // API updates, retries and callbacks share this lock and always use current state.
+                // API operations, retries and scheduled polling share the current build row lock.
                 transactions.executeWithoutResult(transaction -> pollLocked(row.id()));
             } catch (Exception error) {
                 // A failed SQL statement aborts PostgreSQL transactions. Record the failure after rollback.
@@ -59,16 +61,93 @@ public class CiCdPoller {
     private void pollLocked(String buildId) {
         ObjectNode build = readLocked(buildId);
         if (build == null) return;
+        advance(build);
+    }
+
+    private void advance(ObjectNode build) {
         switch (build.path("status").asText()) {
             case "CI_PENDING" -> triggerCi(build);
             case "CI_QUEUED", "CI_RUNNING" -> pollCi(build);
-            case "CD_QUEUED" -> triggerDeploy(build);
+            case "CD_QUEUED" -> {
+                if ("QUEUED".equals(build.path("cd").path("status").asText())) pollDeploy(build);
+                else triggerDeploy(build);
+            }
+            case "CD_RUNNING" -> pollDeploy(build);
             case "GATEWAY_QUEUED" -> {
                 publisher.publish(build);
                 save(build);
             }
             default -> { }
         }
+    }
+
+    /** Manual and scheduled operations take the same row lock before dispatching work. */
+    public ObjectNode runStage(String buildId, String stage) {
+        if (!Set.of("CI", "CD", "GATEWAY").contains(stage)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unknown pipeline stage");
+        }
+        String expected = pendingStatus(stage);
+        ObjectNode prepared = transactions.execute(transaction -> prepareManualStage(buildId, stage));
+        if (!expected.equals(prepared.path("status").asText())) return prepared;
+        try {
+            return transactions.execute(transaction -> {
+                ObjectNode build = readLocked(buildId);
+                if (build == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Build not found");
+                // The scheduler may already have completed this operation after preparation committed.
+                if (expected.equals(build.path("status").asText())) advance(build);
+                return build;
+            });
+        } catch (RuntimeException error) {
+            // A failed gateway SQL statement rolls back before its failure is persisted.
+            return transactions.execute(transaction -> {
+                recordFailure(buildId, error);
+                return readLocked(buildId);
+            });
+        }
+    }
+
+    private ObjectNode prepareManualStage(String buildId, String stage) {
+        ObjectNode build = readLocked(buildId);
+        if (build == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Build not found");
+        identity.validateBuild(build);
+        String status = build.path("status").asText();
+        // A click can race with the scheduler or a response can be lost. Never dispatch twice.
+        boolean alreadyStarted = switch (stage) {
+            case "CI" -> Set.of("CI_QUEUED", "CI_RUNNING").contains(status) || PipelineSupport.verifiedCi(build);
+            case "CD" -> "CD_RUNNING".equals(status) || Set.of("QUEUED", "SUCCESS").contains(build.path("cd").path("status").asText());
+            default -> "PUBLISHED".equals(status);
+        };
+        if (alreadyStarted) return build;
+        if (stage.equals("CI") && status.equals("BUILDING")) {
+            build = BuildPipelineHandoff.prepare(build);
+            status = build.path("status").asText();
+        }
+        String expected = pendingStatus(stage);
+        if (Set.of("FAILED", "CI_FAILED", "CD_FAILED", "GATEWAY_FAILED").contains(status)
+                && stage.equals(PipelineSupport.retryStage(build))) {
+            PipelineSupport.prepareRetry(build);
+        } else if (!expected.equals(status)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Complete preceding stages before starting " + stage);
+        }
+        if (stage.equals("CI")) BuildWorkflowPolicy.verifyReady(build);
+        if (!stage.equals("CI") && !PipelineSupport.verifiedCi(build)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Deployment requires verified CI");
+        }
+        if (stage.equals("GATEWAY") && !"SUCCESS".equals(build.path("cd").path("status").asText())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Gateway publication requires healthy CD");
+        }
+        PipelineSupport.log(build, "manual-trigger", "INFO", "控制台手动触发 " + stage + " 阶段");
+        // Persist retry history and operator intent even if external work later rolls back.
+        save(build);
+        return build;
+    }
+
+    private String pendingStatus(String stage) {
+        return switch (stage) {
+            case "CI" -> "CI_PENDING";
+            case "CD" -> "CD_QUEUED";
+            default -> "GATEWAY_QUEUED";
+        };
     }
 
     private void triggerCi(ObjectNode build) {
@@ -149,30 +228,85 @@ public class CiCdPoller {
     private void triggerDeploy(ObjectNode build) {
         identity.validateBuild(build);
         if (!PipelineSupport.verifiedCi(build)) throw new IllegalStateException("Deployment requires verified CI");
-        // Old queued records may predate attempt IDs.
-        if (build.path("cd").path("attemptId").asText().isBlank()) PipelineSupport.queueCd(build);
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("systemId", build.path("systemId").asText());
-        payload.put("buildId", build.path("id").asText());
-        payload.put("appId", build.path("appId").asText());
-        payload.put("releaseName", build.path("appId").asText());
-        payload.put("namespace", build.path("namespace").asText("default"));
-        payload.put("chart", build.path("helmChart").asText("./deploy/helm"));
-        payload.put("imageTag", build.path("ci").path("imageTag").asText(build.path("imageTag").asText()));
-        payload.put("attemptId", build.path("cd").path("attemptId").asText());
-        payload.put("callbackUrl", System.getenv().getOrDefault("PLATFORM_CALLBACK_BASE_URL", "http://localhost:8080")
-                + "/api/cicd/builds/" + build.path("id").asText() + "/events");
-        PipelineSupport.step(build, PipelineSupport.deploymentStep(build), "Helm 部署").put("status", "RUNNING");
-        PipelineSupport.log(build, "cd-trigger", "INFO", "deploy-server 请求入参 " + payload);
+        ObjectNode cd = build.with("cd");
         try {
-            DeployServerClient.Result result = deploy.deploy(payload);
-            build.put("status", "CD_RUNNING");
-            build.with("cd").put("status", "RUNNING").put("responseStatus", result.status()).put("responseBody", result.body());
-            PipelineSupport.log(build, "cd-trigger", "INFO", "deploy-server 响应 HTTP " + result.status() + "，Body=" + result.body());
+            cdParameters.snapshot(build);
+            Map<String, String> parameters = CdParameters.parameters(build);
+            PipelineSupport.log(build, "cd-trigger", "INFO", "Jenkins CD 请求入参 " + parameters);
+            JenkinsClient.Result result = jenkins.triggerCd(parameters);
+            if (result.location() == null || result.location().isBlank()) throw new IllegalStateException("Jenkins CD queue URL is missing");
+            cd.put("status", "QUEUED").put("queueUrl", result.location()).put("responseStatus", result.status());
+            if (result.body() != null) cd.put("responseBody", result.body());
+            PipelineSupport.step(build, PipelineSupport.deploymentStep(build), "Jenkins CD 部署").put("status", "RUNNING");
+            PipelineSupport.log(build, "cd-trigger", "INFO", "Jenkins CD 响应 HTTP " + result.status() + "，Location=" + result.location());
         } catch (Exception error) {
-            PipelineSupport.fail(build, "CD", "deploy-server 调用失败 " + error.getMessage());
+            PipelineSupport.fail(build, "CD", "Jenkins CD 调用失败 " + error.getMessage());
         }
         save(build);
+    }
+
+    private void pollDeploy(ObjectNode build) {
+        if (!PipelineSupport.verifiedCi(build)) throw new IllegalStateException("Deployment requires verified CI");
+        ObjectNode cd = build.with("cd");
+        String buildUrl = cd.path("buildUrl").asText();
+        String target = buildUrl.isBlank() ? cd.path("queueUrl").asText() : buildUrl;
+        if (!"JENKINS".equals(cd.path("provider").asText()) || target.isBlank()) {
+            PipelineSupport.fail(build, "CD", "当前 CD 缺少 Jenkins 任务记录，请点击重试 CD 交由 Jenkins 执行");
+            save(build);
+            return;
+        }
+        String pollUrl = target + (target.endsWith("/") ? "" : "/") + "api/json";
+        PipelineSupport.log(build, "cd-status", "INFO", "Jenkins CD 状态查询 GET " + pollUrl);
+        JsonNode response;
+        try {
+            JenkinsClient.Result result = jenkins.get(pollUrl);
+            PipelineSupport.log(build, "cd-status", "INFO", "Jenkins CD 状态查询出参 HTTP " + result.status() + "，Body=" + result.body());
+            response = json.readTree(result.body() == null ? "{}" : result.body());
+        } catch (Exception error) {
+            PipelineSupport.log(build, "cd-status", "ERROR", "Jenkins CD 状态查询失败，继续等待 " + error.getMessage());
+            save(build);
+            return; // Never resubmit CD because polling failed.
+        }
+        if (response.path("cancelled").asBoolean()) {
+            PipelineSupport.fail(build, "CD", "Jenkins CD 排队任务已取消");
+        } else if (buildUrl.isBlank()) {
+            String executable = response.path("executable").path("url").asText();
+            if (!executable.isBlank()) {
+                cd.put("buildUrl", executable).put("buildNumber", response.path("executable").path("number").asInt())
+                        .put("status", "RUNNING");
+                build.put("status", "CD_RUNNING");
+            }
+        } else if (!response.path("building").asBoolean(true) && !response.path("result").asText().isBlank()) {
+            String outcome = response.path("result").asText();
+            cd.put("result", outcome);
+            if (!"SUCCESS".equals(outcome)) {
+                PipelineSupport.fail(build, "CD", "Jenkins CD 结果 " + outcome + "，任务=" + buildUrl);
+            } else if (!matchesCdParameters(build, response)) {
+                PipelineSupport.fail(build, "CD", "Jenkins CD 构建参数与本次部署不一致，拒绝发布网关");
+            } else {
+                cd.put("status", "SUCCESS").put("completedAt", Instant.now().toString());
+                JsonNode parameters = cd.path("parameters");
+                build.put("namespace", parameters.path("NAMESPACE").asText())
+                        .put("containerPort", Integer.parseInt(parameters.path("CONTAINER_PORT").asText()))
+                        .put("servicePort", cd.path("servicePort").asInt());
+                PipelineSupport.step(build, PipelineSupport.deploymentStep(build), "Jenkins CD 部署")
+                        .put("status", "SUCCESS").put("completedAt", Instant.now().toString());
+                build.put("status", "GATEWAY_QUEUED");
+                PipelineSupport.log(build, "cd-status", "INFO", "Jenkins CD 成功且部署参数核验通过，等待发布网关");
+            }
+        }
+        save(build);
+    }
+
+    private boolean matchesCdParameters(JsonNode build, JsonNode response) {
+        Map<String, String> actual = new java.util.HashMap<>();
+        for (JsonNode action : response.path("actions")) {
+            for (JsonNode parameter : action.path("parameters")) {
+                actual.put(parameter.path("name").asText(), parameter.path("value").asText());
+            }
+        }
+        return CdParameters.parameters(build).entrySet().stream()
+                .allMatch(entry -> entry.getValue().equals(actual.get(entry.getKey())));
     }
 
     private ObjectNode readLocked(String buildId) {
@@ -191,7 +325,7 @@ public class CiCdPoller {
         String status = build.path("status").asText();
         String stage;
         if (status.equals("GATEWAY_QUEUED")) stage = "GATEWAY";
-        else if (status.equals("CD_QUEUED")) stage = "CD";
+        else if (Set.of("CD_QUEUED", "CD_RUNNING").contains(status)) stage = "CD";
         else if (Set.of("CI_PENDING", "CI_QUEUED", "CI_RUNNING").contains(status)) stage = "CI";
         else return;
         PipelineSupport.fail(build, stage, error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());

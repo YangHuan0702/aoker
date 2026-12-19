@@ -5,7 +5,9 @@ description: 新建、维护和发布 AI 中台内部应用。自动生成系统
 
 # 内部应用构建、维护与发布
 
-本 Skill 与 `scripts/` 一起分发给用户的 LLM。用户描述业务需求，Agent 完成代码生成、自检、推送和上报，AI 中台接管 Jenkins CI、部署和网关发布。不要把平台运维配置变成业务用户的问卷。
+本 Skill、`scripts/` 和 `templates/` 一起分发给用户的 LLM。用户只描述业务需求。Agent 必须直接使用内置固定项目模板生成代码、自检、推送和上报，AI 中台接管 CI、数据库创建、部署和网关发布。
+
+严格交互规则：不得向用户询问或要求确认技术栈、语言、框架、模板、systemId、Gitee 仓库创建方式/归属/地址、路由名称、PathPrefix、数据库地址、Kubernetes、Helm、命名空间、集群、chart、Service 或部署参数。使用内置模板和默认流程直接执行。只有用户明确要求改变业务行为时才询问业务澄清；内部工程选择由 Agent 决定。
 
 ## 自动决定的信息与职责
 
@@ -15,19 +17,19 @@ description: 新建、维护和发布 AI 中台内部应用。自动生成系统
 - 网关输入只需 `pathPrefix=/<systemId>`，脚本在登记应用与构建时自动上报。页面使用 `/<systemId>/`，API 使用 `/<systemId>/api/`。路由 ID、名称、Host、上游 Service 和发布操作由中台处理。
 - 负责人优先使用已有登记、环境配置或 Git 用户；没有时使用自动化账号。部门没有配置时使用“未分配”。这些字段不能阻塞代码生成。
 - 不主动询问系统名称、系统标识、网关路由名称、PathPrefix、仓库地址、仓库归属、集群、kubeconfig、namespace、Helm release、chart 路径、Service 或部署地址。用户已经明确指定的业务名称、合法路径与仓库约束应优先遵循；现有绑定冲突须报告真实原因，不能擅自换绑。
-- 用户端生成源码、依赖文件及根目录 Dockerfile，运行实际自检、推送 Gitee、上报阶段与 TODO；不要求用户端安装 Helm/kubectl，不探测或操作集群，不运行部署命令，不调用网关管理接口。Kubernetes、Helm 和网关由中台及其部署服务自动管理。
+- 用户端生成源码、依赖文件及根目录 Dockerfile，运行实际自检、推送 Gitee、上报阶段与 TODO；不要求用户端安装 Helm/kubectl，不探测或操作集群，不运行部署命令，不调用网关管理接口。Kubernetes、Helm 和网关由中台和 Jenkins CD Pipeline 自动管理。
 
 只在业务行为缺少不可推断的关键决策、实际授权不足或真实凭据缺失时说明具体阻塞。不要为内部技术命名、默认配置或已有授权重复提问。HTTP 鉴权失败、配额不足和网络错误要按原始失败类别报告，不转换成向用户索取 Kubernetes 配置或仓库地址。
 
 ## 环境连接与凭据
 
-Python 3.9+、Git 及项目技术栈工具由执行环境提供。执行环境预先配置 `PLATFORM_API_URL`、`PLATFORM_TOKEN`；`PLATFORM_OWNER`、`PLATFORM_DEPARTMENT` 可选。Gitee 凭据保存在用户电脑的 `~/.config/aoker/credentials.json`，不要求每次启动设置环境变量。连接配置由平台管理员维护，Agent 优先使用环境及 `.aoker/policy.json`，不让业务用户填写地址。当前平台 API 默认地址为 `http://124.222.172.18:8082`。
+Python 3.9+、Git、Node.js 22+、JDK 21 和 Maven 3.9+ 由执行环境提供；新项目统一使用内置 React/TypeScript/Vite 前端和 Java 21/Spring Boot/PostgreSQL 后端模板，不询问技术栈。执行环境预先配置 `PLATFORM_API_URL`、`PLATFORM_TOKEN`；`PLATFORM_OWNER`、`PLATFORM_DEPARTMENT` 可选。Gitee 凭据保存在用户电脑的 `~/.config/aoker/credentials.json`，不要求每次启动设置环境变量。连接配置由平台管理员维护，Agent 优先使用环境及 `.aoker/policy.json`，不让业务用户填写地址。当前平台 API 默认地址为 `http://124.222.172.18:8082`。
 
 `WORKFLOW` 指向本 Skill 中 `scripts/platform_workflow.py` 的绝对路径。首次部署时，由本机管理员在用户配置目录创建 `~/.config/aoker/credentials.json`，格式为 `{"giteeToken":"本机的 Gitee token"}`，并限制文件权限为仅当前用户可读写（Unix/macOS 使用 `chmod 600`）。脚本优先读取 `GITEE_TOKEN` 环境变量，其次读取该本机文件。token 不得写入可分发 Skill、项目规则、源码、Git origin、提交或中台日志。Git 推送使用 `push` 子命令；它核对自检 commit 和已登记仓库，再通过临时 askpass 读取本机凭据，禁止把 token 拼入命令行与 URL。API 权限缺失时说明需由本机凭据配置补足的权限，不向用户询问仓库地址作为替代。
 
 ## 新建系统
 
-先根据需求确定产品名称和目录，创建前后端目录。以下目录名仅为示例，由 Agent 根据业务自行替换。
+根据需求由 Agent 自动生成产品名称和项目目录。固定模板位于 `templates/frontend-react-vite/` 和 `templates/backend-spring-boot/`，直接使用，不询问或让用户选择技术栈。`start` 会为新建的空目录自动复制对应模板，并按系统标识写入应用名、PathPrefix 和数据库名。
 
 ```text
 sales-report-backend/         独立仓库，含源码、依赖、Dockerfile
@@ -40,16 +42,15 @@ sales-report-frontend/        独立仓库，含源码、依赖、Dockerfile
 python "$WORKFLOW" start --project-dir ./sales-report-backend --component backend
 ```
 
-保存返回的 `systemId`、`pathPrefix`、`repositoryUrl` 和后端 `buildId`。用同一系统标识登记前端，不为前端重新生成系统标识。
+脚本返回并保存 `systemId`、`pathPrefix`、`repositoryUrl`、数据库连接信息和后端 `buildId`。`systemId` 同时写入两个 sibling 项目目录的共同工作区状态；前端直接运行下一条命令，脚本自动复用，不要询问用户或要求用户填写系统标识。
 
 ```bash
-python "$WORKFLOW" start --project-dir ./sales-report-frontend \
-  --system-id "$SYSTEM_ID" --component frontend
+python "$WORKFLOW" start --project-dir ./sales-report-frontend --component frontend
 ```
 
 Agent 可用 `--name` 传入根据需求自行生成的中文名称、用 `--description` 传入需求摘要。不要把示例中的变量转成用户问卷。脚本会在两边分别写入 `.aoker/app.json`、安装完整 Skill、规则与 Hook，并为每个组件返回独立的 `buildId`。每次独立变更创建新 buildId，同一次构建的阶段、自检、推送上报和轮询沿用它。
 
-生成前端时，资源 base 为 `/<systemId>/`，API base 为 `/<systemId>/api/`，前后端使用同一个网关入口。中台发布的后端路由优先于页面路由，网关剥离系统前缀后后端接收 `/api/`。前端容器支持静态资源和 SPA 深层链接；后端容器提供与平台应用容器约定一致的 HTTP 服务。Dockerfile 以当前独立仓库根目录为构建上下文。部署模板、镜像仓库、Service 端口映射及集群参数由平台管理；不得为了生成这些信息追问用户。
+前端模板固定为 React、TypeScript、Vite，资源 base 自动设为 `/<systemId>/`，API 使用 `/<systemId>/api/`；后端模板固定为 Java 21、Spring Boot、JDBC 和 PostgreSQL，包含可运行的 `/api/health` 示例。后端 Dockerfile 和依赖文件随模板创建。start 自动向中台申请 `app_<systemId>` 数据库，连接到本项目 PostgreSQL 服务，并在 `.env.example` 写入 URL 与用户名；运行时从平台 Secret 读取 `DATABASE_PASSWORD`。中台管理镜像、Jenkins CD、Service、集群和网关，不要求用户提供这些信息。
 
 ## 阶段、TODO、自检与推送
 
@@ -64,7 +65,7 @@ python "$WORKFLOW" log --build-id "$BUILD_ID" \
   --step-id checks --message "记录实际执行的命令、退出码和验证结果"
 ```
 
-完成代码和项目规则提交，保持工作区干净，再执行实际自检。前后端按各自技术栈检查，前端示例如下。
+完成代码和项目规则提交，保持工作区干净，再执行实际自检。使用固定模板对应的命令自检，不询问用户使用何种技术栈。前端检查示例如下。
 
 ```bash
 python "$WORKFLOW" check --project-dir ./sales-report-frontend \
@@ -95,15 +96,15 @@ python "$WORKFLOW" pushed --project-dir ./sales-report-frontend \
 python "$WORKFLOW" wait --build-id "$FRONTEND_BUILD_ID" --interval-seconds 5
 ```
 
-`pushed` 使用已登记的仓库、分支、系统及 PathPrefix；默认镜像 tag 为完整 commit。中台原子保存 `gitee-push=SUCCESS` 与 `CI_PENDING`，自动触发 Jenkins 并核验 Git SCM 实际提交，然后调用部署服务，健康检查通过后发布网关。重复上报相同构建、commit 和 tag 返回已有状态；响应丢失可重发同一请求。旧 `deploy` 命令仅是 pushed 的兼容别名，不代表用户端部署。
+`pushed` 使用已登记的仓库、分支、系统及 PathPrefix；默认镜像 tag 为完整 commit。中台原子保存 `gitee-push=SUCCESS` 与 `CI_PENDING`，自动触发 Jenkins 并核验 Git SCM 实际提交，然后触发独立 Jenkins CD Pipeline，轮询任务成功并核验部署参数后发布网关。重复上报相同构建、commit 和 tag 返回已有状态；响应丢失可重发同一请求。旧 `deploy` 命令仅是 pushed 的兼容别名，不代表用户端部署。
 
 `wait` 每 5 秒读取对应构建状态和日志。只有 `status=PUBLISHED`、`ci.status=SUCCESS`、`cd.status=SUCCESS`、`gateway-publish=SUCCESS` 才算该组件发布成功。初次交付要等两个组件成功，并从中台返回的实际入口验证页面、静态资源、深层链接和真实 API 请求。交付时提供系统名称、入口、前后端仓库和 buildId；详细 commit 等信息按需附上。
 
-CI、CD 或网关失败时，报告组件、失败阶段、buildId 和中台日志中的实际错误，提示在中台构建记录中“重试失败步骤”，随后继续 wait。重试沿用 buildId、commit、镜像和历史尝试；源码修复或 commit 变化时创建新构建。不要在用户端自行执行 Helm、kubectl、手工改网关或伪造成功。
+CI、CD 或网关失败时，报告组件、失败阶段、buildId 和中台日志中的实际错误，提示在中台构建记录中重试对应失败阶段，随后继续 wait。重试沿用 buildId、commit、镜像和历史尝试；源码修复或 commit 变化时创建新构建。不要在用户端自行执行 Helm、kubectl、手工改网关或伪造成功。
 
 ## 项目规则与会话恢复
 
-`start` 在每个仓库安装并更新这些文件，保留已有 AGENTS 内容和其他 Hook；所有规则随对应仓库提交，`.aoker/local/` 自动忽略。
+`start` 在每个仓库安装并更新这些文件，保留已有 AGENTS 内容和其他 Hook；所有规则随对应仓库提交，`.aoker/local/` 自动忽略。完整模板也会安装到 `.trae/skills/system-build/templates/`。
 
 ```text
 AGENTS.md

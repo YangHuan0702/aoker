@@ -14,14 +14,14 @@ if [[ "$PUSH_IMAGES" != true && "$PUSH_IMAGES" != false ]]; then
     echo 'PUSH_IMAGES must be true or false' >&2
     exit 2
 fi
-modules=(platform-api gateway deploy-server)
+modules=(platform-api gateway)
 if (( $# > 0 )); then
     modules=("$@")
 fi
 # Validate the complete selection before building or pushing any image.
 for module in "${modules[@]}"; do
     case "$module" in
-        platform-api|gateway|deploy-server) ;;
+        platform-api|gateway) ;;
         *) echo "Unknown backend module: $module" >&2; exit 2 ;;
     esac
 done

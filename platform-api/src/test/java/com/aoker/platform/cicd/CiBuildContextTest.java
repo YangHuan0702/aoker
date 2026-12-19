@@ -26,7 +26,7 @@ class CiBuildContextTest {
     private final JenkinsClient jenkins = mock(JenkinsClient.class);
     private final GatewayRouteMapper routes = mock(GatewayRouteMapper.class);
     private final ApplicationIdentity identity = new ApplicationIdentity(records, json);
-    private final CiCdController controller = new CiCdController(records, jenkins, json, identity, "api", "callback");
+    private final CiCdController controller = new CiCdController(records, jenkins, json, identity, "api");
     private static final String REPOSITORY = "https://gitee.com/team/report-backend.git";
     private PlatformRecord build;
 
@@ -85,26 +85,6 @@ class CiBuildContextTest {
     }
 
     @Test
-    void statusCallbackProtectsOwnership() {
-        for (String field : List.of("id", "systemId", "appId", "component", "repositoryUrl")) {
-            assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
-                    () -> controller.status("b1", "Bearer callback", Map.of(field, "other"))).getStatusCode());
-        }
-        verify(records, never()).upsert(any());
-    }
-
-    @Test
-    void deploymentCallbackRejectsCorruptBuildOwnership() throws Exception {
-        var data = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(build.payload());
-        data.put("systemId", "other");
-        build = new PlatformRecord("builds", "b1", data.toString());
-        DeployCallback event = json.readValue("{\"eventId\":\"ready\",\"status\":\"PUBLISHED\"}", DeployCallback.class);
-        assertThrows(ResponseStatusException.class, () -> controller.event("b1", "Bearer callback", event));
-        verifyNoInteractions(routes);
-        verify(records, never()).upsert(any());
-    }
-
-    @Test
     void ciReadinessIsEnforcedEvenWhenCallingTriggerDirectly() throws Exception {
         var original = json.readTree(build.payload());
         for (String missing : List.of("progress", "todos", "commit", "checksEvidence")) {
@@ -127,99 +107,55 @@ class CiBuildContextTest {
             build = new PlatformRecord("builds", "b1", data.toString());
             when(records.findAll("builds")).thenReturn(List.of(build));
             when(jenkins.get(anyString())).thenReturn(new JenkinsClient.Result(200, null, response));
-            DeployServerClient deploy = mock(DeployServerClient.class);
-            new CiCdPoller(records, jenkins, deploy, json, identity, mock(GatewayPublisher.class), mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
+            CdParameters cdParameters = new CdParameters("124.222.172.18:80", "library", "default", 1, 80, 8080, 0);
+            new CiCdPoller(records, jenkins, cdParameters, json, identity, mock(GatewayPublisher.class), mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
             assertEquals("CI_FAILED", json.readTree(build.payload()).path("status").asText());
-            verifyNoInteractions(deploy);
+            verify(jenkins, never()).triggerCd(anyMap());
         }
     }
 
     @Test
-    void genericStatusCannotPublishManagedBuild() {
-        assertThrows(ResponseStatusException.class,
-                () -> controller.status("b1", "Bearer callback", Map.of("status", "PUBLISHED")));
-        verifyNoInteractions(routes);
-        verify(records, never()).upsert(any());
-    }
-
-    @Test
-    void agentTokenCannotSendDeploymentEvents() throws Exception {
-        DeployCallback event = json.readValue("{\"status\":\"PUBLISHED\",\"stepId\":\"helm-health\",\"exitCode\":0}", DeployCallback.class);
-        assertEquals(HttpStatus.UNAUTHORIZED, assertThrows(ResponseStatusException.class,
-                () -> controller.event("b1", "Bearer api", event)).getStatusCode());
-        var misconfigured = new CiCdController(records, jenkins, json, identity, "same", "same");
-        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
-                () -> misconfigured.event("b1", "Bearer same", event)).getStatusCode());
-    }
-
-    @Test
-    void pollingUsesLockedCurrentStateAndPreservesPublishedCallback() throws Exception {
+    void pollingUsesLockedCurrentStateAndPreservesPublishedResult() throws Exception {
         ObjectNode queued = (ObjectNode) json.readTree(build.payload());
         queued.put("status", "CI_RUNNING");
         queued.putObject("ci").put("buildUrl", "http://jenkins/job/1/");
         PlatformRecord snapshot = new PlatformRecord("builds", "b1", queued.toString());
         ObjectNode published = queued.deepCopy();
         published.put("status", "PUBLISHED");
-        published.putArray("logs").addObject().put("message", "publication callback completed");
+        published.putArray("logs").addObject().put("message", "publication completed");
         build = new PlatformRecord("builds", "b1", published.toString());
         when(records.findAll("builds")).thenReturn(List.of(snapshot));
-        DeployServerClient deploy = mock(DeployServerClient.class);
+        CdParameters cdParameters = new CdParameters("124.222.172.18:80", "library", "default", 1, 80, 8080, 0);
 
-        new CiCdPoller(records, jenkins, deploy, json, identity, mock(GatewayPublisher.class),
+        new CiCdPoller(records, jenkins, cdParameters, json, identity, mock(GatewayPublisher.class),
                 mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
 
         verify(records).lockOne("builds", "b1");
         verify(records, never()).upsert(any());
-        verifyNoInteractions(jenkins, deploy);
+        verifyNoInteractions(jenkins);
         assertEquals("PUBLISHED", json.readTree(build.payload()).path("status").asText());
-        assertEquals("publication callback completed", json.readTree(build.payload()).at("/logs/0/message").asText());
+        assertEquals("publication completed", json.readTree(build.payload()).at("/logs/0/message").asText());
     }
 
     @Test
-    void publicationRequiresVerifiedCiAndSuccessfulHealthEvent() throws Exception {
-        ObjectNode active = (ObjectNode) json.readTree(build.payload());
-        active.put("status", "CD_RUNNING");
-        active.putObject("ci").put("status", "SUCCESS").put("verifiedCommit", "a".repeat(40));
-        for (String eventJson : List.of(
-                "{\"status\":\"PUBLISHED\",\"stepId\":\"helm-upgrade\",\"exitCode\":0}",
-                "{\"status\":\"PUBLISHED\",\"stepId\":\"helm-health\",\"exitCode\":1}",
-                "{\"status\":\"PUBLISHED\",\"stepId\":\"helm-health\"}")) {
-            build = new PlatformRecord("builds", "b1", active.toString());
-            DeployCallback event = json.readValue(eventJson, DeployCallback.class);
-            assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
-                    () -> controller.event("b1", "Bearer callback", event)).getStatusCode());
-        }
-        active.with("ci").put("verifiedCommit", "b".repeat(40));
-        build = new PlatformRecord("builds", "b1", active.toString());
-        DeployCallback validHealth = json.readValue(
-                "{\"status\":\"PUBLISHED\",\"stepId\":\"helm-health\",\"exitCode\":0}", DeployCallback.class);
-        assertThrows(ResponseStatusException.class, () -> controller.event("b1", "Bearer callback", validHealth));
-        verifyNoInteractions(routes);
-        verify(records, never()).upsert(any());
-    }
-
-    @Test
-    void deployRequestCarriesSystemAndAppFromBuild() throws Exception {
+    void cdRequestUsesRegisteredAppAndVerifiedImage() throws Exception {
         var data = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(build.payload());
-        data.put("status", "CI_RUNNING").put("helmChart", "/charts/report-backend").put("namespace", "apps");
+        data.put("status", "CI_RUNNING").put("namespace", "apps");
         data.putObject("ci").put("buildUrl", "http://jenkins/job/1/").put("imageTag", "backend-v1");
         build = new PlatformRecord("builds", "b1", data.toString());
         when(records.findAll("builds")).thenReturn(List.of(build));
         when(jenkins.get(anyString())).thenReturn(new JenkinsClient.Result(200, null, "{\"building\":false,\"result\":\"SUCCESS\",\"actions\":[{\"lastBuiltRevision\":{\"SHA1\":\"" + "a".repeat(40) + "\"}}]}"));
-        DeployServerClient deploy = mock(DeployServerClient.class);
-        when(deploy.deploy(anyMap())).thenReturn(new DeployServerClient.Result(202, "accepted"));
-        new CiCdPoller(records, jenkins, deploy, json, identity, mock(GatewayPublisher.class), mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
+        CdParameters cdParameters = new CdParameters("124.222.172.18:80", "library", "default", 1, 80, 8080, 0);
+        when(jenkins.triggerCd(anyMap())).thenReturn(new JenkinsClient.Result(201, "http://jenkins/queue/cd/", "queued"));
+        var poller = new CiCdPoller(records, jenkins, cdParameters, json, identity, mock(GatewayPublisher.class), mock(org.springframework.transaction.PlatformTransactionManager.class));
+        poller.poll();
         assertEquals("CD_QUEUED", json.readTree(build.payload()).path("status").asText());
-        new CiCdPoller(records, jenkins, deploy, json, identity, mock(GatewayPublisher.class), mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
+        poller.poll();
         @SuppressWarnings("unchecked")
-        ArgumentCaptor<Map<String, Object>> payload = ArgumentCaptor.forClass(Map.class);
-        verify(deploy).deploy(payload.capture());
-        assertEquals("report", payload.getValue().get("systemId"));
-        assertEquals("report-backend", payload.getValue().get("appId"));
-        assertEquals("report-backend", payload.getValue().get("releaseName"));
-        assertEquals("backend-v1", payload.getValue().get("imageTag"));
-        assertEquals("/charts/report-backend", payload.getValue().get("chart"));
-        assertEquals("apps", payload.getValue().get("namespace"));
-        assertEquals("CD_RUNNING", json.readTree(build.payload()).path("status").asText());
+        ArgumentCaptor<Map<String, String>> payload = ArgumentCaptor.forClass(Map.class);
+        verify(jenkins).triggerCd(payload.capture());
+        assertEquals(Map.of("APP_NAME", "report-backend", "IMAGE_TAG", "backend-v1", "HARBOR_HOST", "124.222.172.18:80",
+                "HARBOR_PROJECT", "library", "NAMESPACE", "apps", "REPLICAS", "1", "CONTAINER_PORT", "8080"), payload.getValue());
+        assertEquals("CD_QUEUED", json.readTree(build.payload()).path("status").asText());
     }
 }

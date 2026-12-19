@@ -1,0 +1,18 @@
+server:
+  port: ${PORT:8080}
+spring:
+  application:
+    name: __APP_ID__
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/__DATABASE_NAME__}
+    username: ${DATABASE_USER:aoker}
+    password: ${DATABASE_PASSWORD:aoker}
+    driver-class-name: org.postgresql.Driver
+  sql:
+    init:
+      mode: never
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
