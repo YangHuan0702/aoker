@@ -19,7 +19,7 @@ skills/build-system/                   分发给用户的新建与维护 Skill
 
 ## CI/CD 链路
 
-1. Agent 为前端和后端分别创建独立 Git 仓库，各自调用 `start --system-id <系统标识> --component frontend|backend` 登记应用和构建记录，完成代码生成、自检和 Gitee 推送。
+1. Agent 自动生成系统名称、systemId 和 PathPrefix，通过 Gitee API 为前后端创建独立私有仓库。首个组件调用 `start --component backend`，后续组件复用返回的 systemId；用户端仅生成代码、自检、推送和上报，中台自动完成 Kubernetes 部署及网关发布。
 2. Agent 对两个仓库各自调用 `pushed` 上报推送日志和 commit。AI 中台原子保存交接状态，后台自动向 Jenkins 发起构建，各自追踪 `buildId`、commit、镜像和 Helm release。
 3. 每个仓库使用自己的根目录 Dockerfile、依赖文件和 Helm chart。Jenkins JSON 参数为 `GIT_URL`、`GIT_BRANCH`、`GIT_COMMIT`、`APP_NAME`、`IMAGE_TAG`，其中 `APP_NAME` 分别为 `<系统标识>-frontend` 和 `<系统标识>-backend`。
 4. Jenkins 公共任务按 `GIT_COMMIT` 检出指定提交，并执行项目构建与检查。AI 中台查询 Jenkins queue/build 状态，从 Git SCM `lastBuiltRevision.SHA1` 核验实际构建的 commit。CI 成功且提交匹配后自动调用 deploy-server。
@@ -33,7 +33,7 @@ skills/build-system/                   分发给用户的新建与维护 Skill
 
 ## 本地启动
 
-先准备 Node.js 20+、JDK 21、Maven 3.9+、PostgreSQL 和 Helm。分别设置不同的 `PLATFORM_TOKEN`、`PLATFORM_CALLBACK_TOKEN`、`DEPLOY_SERVER_TOKEN`，再设置 `JENKINS_URL`、`JENKINS_TOKEN`、`DEPLOY_SERVER_URL` 后启动平台 API、deploy-server、网关和前端。Agent 环境仅配置 `PLATFORM_TOKEN`。平台 API 与 deploy-server 使用 `DEPLOY_SERVER_TOKEN` 调用部署，deploy-server 使用 `PLATFORM_CALLBACK_TOKEN` 向平台回调。回调凭据与 Agent 凭据相同时平台会拒绝回调。默认端口为平台 API `8080`、deploy-server `8091`、网关 `8081`、前端 `5173`。
+先准备 Node.js 20+、JDK 21、Maven 3.9+、PostgreSQL 和 Helm。分别设置不同的 `PLATFORM_TOKEN`、`PLATFORM_CALLBACK_TOKEN`、`DEPLOY_SERVER_TOKEN`，再设置 `JENKINS_URL`、`JENKINS_TOKEN`、`DEPLOY_SERVER_URL` 后启动平台 API、deploy-server、网关和前端。Agent 运行环境配置 `PLATFORM_API_URL` 和 `PLATFORM_TOKEN`。Gitee token 保存在用户电脑 `~/.config/aoker/credentials.json` 的 `giteeToken` 字段，脚本自动读取；该文件权限限为当前用户可读写，不放进可分发 Skill、项目仓库或中台日志。平台 API 与 deploy-server 使用 `DEPLOY_SERVER_TOKEN` 调用部署，deploy-server 使用 `PLATFORM_CALLBACK_TOKEN` 向平台回调。回调凭据与 Agent 凭据相同时平台会拒绝回调。默认端口为平台 API `8080`、deploy-server `8091`、网关 `8081`、前端 `5173`。
 
 在仓库根目录构建全部后端模块（platform-api、gateway、deploy-server）：
 
@@ -82,7 +82,7 @@ Kubernetes 使用 `deploy/helm/aoker-backend` chart。先配置数据库、Secre
 
 ## 分发 Skill
 
-将 `skills/build-system/` 目录整体提供给用户的 LLM。首次登记时脚本会将 `appId`、共同的 `systemId` 和当前仓库的 `component` 写入各自根目录的 `.aoker/app.json`，随代码提交。前后端的应用标识分别为 `<systemId>-frontend`、`<systemId>-backend`。维护时在对应仓库运行 `start --existing`，创建该组件的新构建。每个仓库提交代码并保持工作区干净后，分别执行实际自检，完成 AI 阶段及 TODO，推送同一 commit 并上报推送完成日志，然后等待中台状态。以下命令在应用仓库根目录执行。
+将 `skills/build-system/` 目录整体提供给用户的 LLM。 Agent 根据业务自动命名系统；首个组件执行 `start --component backend` 时可省略系统标识、名称、仓库地址与所有 Kubernetes 参数。脚本自动生成 systemId 和 PathPrefix，通过 Gitee API 创建私有仓库并设置 origin；前端复用返回的 systemId。负责人和部门有默认值。用户端只生成代码、Dockerfile、自检、推送和上报，集群部署参数及路由名称由中台管理，不向业务用户询问。当前平台 API 默认地址为 `http://124.222.172.18:8082`，可通过运行环境覆盖。首次登记时脚本会将 `appId`、共同的 `systemId` 和当前仓库的 `component` 写入各自根目录的 `.aoker/app.json`，随代码提交。前后端的应用标识分别为 `<systemId>-frontend`、`<systemId>-backend`。维护时在对应仓库运行 `start --existing`，创建该组件的新构建。每个仓库提交代码并保持工作区干净后，分别执行实际自检，完成 AI 阶段及 TODO，推送同一 commit 并上报推送完成日志，然后等待中台状态。以下命令在应用仓库根目录执行。
 
 ```bash
 WORKFLOW=.trae/skills/system-build/scripts/platform_workflow.py

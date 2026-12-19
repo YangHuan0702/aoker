@@ -59,7 +59,7 @@ class WorkflowChecks(unittest.TestCase):
         return {"buildId": (body or {}).get("buildId", "build-check"), "status": "CI_QUEUED"}
 
     def run_command(self, *args):
-        if args[0] in ("start", "pushed", "deploy"):
+        if args[0] in ("start", "pushed", "deploy", "push"):
             args = (*args, "--project-dir", str(self.project))
         parsed = workflow.parser().parse_args(args)
         parsed.func(parsed)
@@ -337,12 +337,175 @@ class WorkflowChecks(unittest.TestCase):
                 self.run_command("start", "--name", "Report", "--owner", "alice", "--department", "dev", *extra)
         self.assertEqual([], self.writes)
 
-    def test_component_records_chart_namespace_and_gateway_host(self):
+    def test_component_reports_path_prefix_without_inventing_infrastructure(self):
         with patch.dict(workflow.os.environ, {"PLATFORM_GATEWAY_HOST": "apps.internal"}):
-            build = self.start_component("backend", "--helm-chart", "/charts/report-backend", "--namespace", "apps")
-        self.assertEqual("/charts/report-backend", build["helmChart"])
-        self.assertEqual("apps", build["namespace"])
-        self.assertEqual("apps.internal", build["gatewayHost"])
+            build = self.start_component("backend")
+        self.assertEqual("/report", build["pathPrefix"])
+        self.assertEqual("/report", self.app["pathPrefix"])
+        for field in ("helmChart", "namespace", "gatewayHost", "routeId", "serviceUri"):
+            self.assertNotIn(field, build)
+            self.assertNotIn(field, self.app)
+
+    def test_maintenance_keeps_platform_managed_legacy_deployment_settings(self):
+        self.start_component("backend")
+        self.app.update(helmChart="/charts/report-backend", namespace="apps", gatewayHost="apps.internal")
+        self.run_command("start", "--existing")
+        self.assertEqual("/charts/report-backend", self.builds[-1]["helmChart"])
+        self.assertEqual("apps", self.builds[-1]["namespace"])
+        self.assertEqual("apps.internal", self.builds[-1]["gatewayHost"])
+
+    def test_new_component_autogenerates_identity_repository_and_metadata(self):
+        def gitee(method, path, body=None):
+            if path == "/user":
+                return {"login": "alice"}
+            self.assertEqual("POST", method)
+            self.assertEqual("/user/repos", path)
+            self.assertTrue(body["private"])
+            self.assertFalse(body["auto_init"])
+            return {"html_url": "https://gitee.com/alice/" + body["path"]}
+
+        with patch.object(workflow, "gitee_request", side_effect=gitee) as api:
+            self.run_command("start", "--component", "backend")
+        build = self.builds[-1]
+        system_id = build["systemId"]
+        self.assertRegex(system_id, r"^[a-z0-9-]+-[a-f0-9]{8}$")
+        self.assertEqual(system_id + "-backend", build["appId"])
+        self.assertEqual("/" + system_id, build["pathPrefix"])
+        self.assertTrue(build["appName"])
+        self.assertTrue(build["owner"])
+        self.assertTrue(build["department"])
+        self.assertEqual(2, api.call_count)
+        self.assertEqual(build["repositoryUrl"], workflow.git_value(self.project, "remote", "get-url", "origin"))
+        self.assertEqual(system_id, json.loads(self.binding.read_text())["systemId"])
+        self.assertIn("/.aoker/local/", (self.project / ".gitignore").read_text())
+        self.assertNotIn("helmChart", build)
+
+    def test_automatic_registration_failure_reuses_generated_system_and_repository(self):
+        gitee = patch.object(workflow, "gitee_request", side_effect=[
+            {"login": "alice"}, {"html_url": "https://gitee.com/alice/new-backend"}])
+        with gitee as api:
+            def fail_registration(method, path, body=None):
+                if method == "POST" and path == "/api/platform/apps":
+                    raise RuntimeError("platform offline")
+                return self.request(method, path, body)
+            with patch.object(workflow, "request", side_effect=fail_registration):
+                with self.assertRaisesRegex(RuntimeError, "platform offline"):
+                    self.run_command("start", "--component", "backend")
+            expected = json.loads((self.project / ".aoker/local/registration.json").read_text())
+            self.run_command("start", "--component", "backend")
+            self.assertEqual(2, api.call_count)
+        self.assertEqual(expected["systemId"], self.builds[-1]["systemId"])
+        self.assertEqual("https://gitee.com/alice/new-backend.git", self.builds[-1]["repositoryUrl"])
+
+    def test_missing_gitee_credentials_never_posts_empty_repository_registration(self):
+        with patch.dict(workflow.os.environ, {"GITEE_TOKEN": ""}):
+            with self.assertRaisesRegex(RuntimeError, "本机 Gitee 凭据"):
+                self.run_command("start", "--component", "backend")
+        self.assertEqual([], self.writes)
+        self.assertFalse(self.binding.exists())
+
+    def test_existing_origin_skips_repository_api_and_defaults_metadata(self):
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.project)], check=True)
+        subprocess.run(["git", "-C", str(self.project), "remote", "add", "origin",
+                        "https://gitee.com/alice/report-backend.git"], check=True)
+        with patch.object(workflow, "gitee_request") as api:
+            self.run_command("start", "--system-id", "report", "--component", "backend")
+        api.assert_not_called()
+        self.assertEqual("https://gitee.com/alice/report-backend.git", self.builds[-1]["repositoryUrl"])
+
+    def test_gitee_transport_authentication_and_error_redaction(self):
+        secret = "test-gitee-credential"
+        response = io.StringIO('{"html_url":"https://gitee.com/alice/report"}')
+        with patch.dict(workflow.os.environ, {"GITEE_TOKEN": secret}), patch.object(
+                workflow.urllib.request, "urlopen", return_value=response) as send:
+            workflow.gitee_request("POST", "/user/repos", {"name": "report", "private": True})
+        outgoing = send.call_args.args[0]
+        self.assertEqual("https://gitee.com/api/v5/user/repos", outgoing.full_url)
+        self.assertEqual(secret, json.loads(outgoing.data)["access_token"])
+        self.assertTrue(json.loads(outgoing.data)["private"])
+        error = workflow.urllib.error.HTTPError("https://gitee.com?access_token=" + secret, 403,
+                                               "forbidden", {}, io.BytesIO(secret.encode()))
+        with patch.dict(workflow.os.environ, {"GITEE_TOKEN": secret}), patch.object(
+                workflow.urllib.request, "urlopen", side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 403") as failure:
+                workflow.gitee_request("GET", "/user")
+        self.assertNotIn(secret, str(failure.exception))
+
+    def test_gitee_token_loads_from_private_per_user_config(self):
+        secret = "local-gitee-secret"
+        config_root = self.project / "user-config"
+        config = config_root / "aoker/credentials.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"giteeToken": secret}))
+        config.chmod(0o600)
+        response = io.StringIO('{"login":"alice"}')
+        with patch.dict(workflow.os.environ, {"GITEE_TOKEN": "", "XDG_CONFIG_HOME": str(config_root)}), \
+                patch.object(workflow.urllib.request, "urlopen", return_value=response) as send:
+            self.assertEqual({"login": "alice"}, workflow.gitee_request("GET", "/user"))
+        self.assertIn(secret, send.call_args.args[0].full_url)
+
+    @unittest.skipIf(workflow.os.name == "nt", "POSIX file mode is not available on Windows")
+    def test_gitee_token_rejects_group_or_world_readable_config(self):
+        config_root = self.project / "user-config"
+        config = config_root / "aoker/credentials.json"
+        config.parent.mkdir(parents=True)
+        config.write_text('{"giteeToken":"local-secret"}')
+        config.chmod(0o644)
+        with patch.dict(workflow.os.environ, {"GITEE_TOKEN": "", "XDG_CONFIG_HOME": str(config_root)}):
+            with self.assertRaisesRegex(RuntimeError, "权限过宽"):
+                workflow.gitee_token()
+
+    def test_push_uses_temporary_askpass_and_only_publishes_checked_commit(self):
+        build = self.start_component("backend")
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.project)], check=True)
+        subprocess.run(["git", "-C", str(self.project), "remote", "add", "origin",
+                        build["repositoryUrl"]], check=True)
+        (self.project / "README.md").write_text("checked\n")
+        subprocess.run(["git", "-C", str(self.project), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(self.project), "-c", "user.name=Test", "-c",
+                        "user.email=test@example.com", "commit", "-qm", "checked"], check=True)
+        commit = workflow.git_value(self.project, "rev-parse", "HEAD")
+        build["branch"] = "main"
+        build["checksEvidence"] = {"commit": commit, "exitCode": 0, "cleanWorktree": True}
+        secret = "test-gitee-token-do-not-leak"
+        captured = {}
+        actual_run = subprocess.run
+
+        def fake_push(command, **kwargs):
+            if "push" not in command:
+                return actual_run(command, **kwargs)
+            captured["command"] = command
+            captured["env"] = kwargs["env"]
+            helper = Path(kwargs["env"]["GIT_ASKPASS"])
+            captured["helper"] = helper.read_text()
+            self.assertTrue(helper.exists())
+            return subprocess.CompletedProcess(command, 0, "pushed\n", "")
+
+        with patch.dict(workflow.os.environ, {"GITEE_TOKEN": secret}), patch.object(
+                workflow, "gitee_request", return_value={"login": "alice"}), patch.object(
+                workflow.subprocess, "run", side_effect=fake_push):
+            self.run_command("push", "--build-id", build["id"])
+        self.assertIn(f"HEAD:refs/heads/main", captured["command"])
+        self.assertEqual(secret, captured["env"]["GITEE_TOKEN"])
+        self.assertNotIn(secret, captured["helper"])
+        self.assertNotIn(secret, json.dumps(captured["command"]))
+        self.assertFalse(Path(captured["env"]["GIT_ASKPASS"]).exists())
+
+    def test_push_rejects_commit_without_matching_check(self):
+        build = self.start_component("backend")
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.project)], check=True)
+        subprocess.run(["git", "-C", str(self.project), "remote", "add", "origin",
+                        build["repositoryUrl"]], check=True)
+        (self.project / "README.md").write_text("unchecked\n")
+        subprocess.run(["git", "-C", str(self.project), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(self.project), "-c", "user.name=Test", "-c",
+                        "user.email=test@example.com", "commit", "-qm", "unchecked"], check=True)
+        build["branch"] = "main"
+        build["checksEvidence"] = {"commit": "0" * 40, "exitCode": 0, "cleanWorktree": True}
+        with patch.object(workflow.subprocess, "run", wraps=subprocess.run) as run:
+            with self.assertRaisesRegex(RuntimeError, "成功自检记录"):
+                self.run_command("push", "--build-id", build["id"])
+            self.assertFalse(any("push" in call.args[0] for call in run.call_args_list))
 
     def test_maintenance_preserves_active_release_and_history(self):
         before = copy.deepcopy(self.app)

@@ -62,13 +62,19 @@ public class ApplicationIdentity {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Build repository differs from registered application");
         }
         if (suppliedRepo.isBlank() && !registeredRepo.isBlank()) build.put("repositoryUrl", registeredRepo);
+        String registeredPrefix = app.path("pathPrefix").asText("");
+        String suppliedPrefix = build.path("pathPrefix").asText("");
+        if (!registeredPrefix.isBlank() && !suppliedPrefix.isBlank() && !registeredPrefix.equals(suppliedPrefix)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Build pathPrefix differs from registered application");
+        }
+        if (suppliedPrefix.isBlank() && !registeredPrefix.isBlank()) build.put("pathPrefix", registeredPrefix);
         ObjectNode application = ((ObjectNode) app).deepCopy();
         application.put("repositoryUrl", build.path("repositoryUrl").asText(""));
         validateApplication(application);
     }
 
     public void checkImmutable(JsonNode stored, JsonNode candidate) {
-        for (String field : List.of("id", "appId", "systemId", "component")) {
+        for (String field : List.of("id", "appId", "systemId", "component", "pathPrefix")) {
             if (!stored.path(field).asText("").equals(candidate.path(field).asText(""))) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "Application/build identity is immutable: " + field);
             }

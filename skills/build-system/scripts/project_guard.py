@@ -10,13 +10,17 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
-SKILL_VERSION = "1.2.0"
+SKILL_VERSION = "1.3.1"
 POLICY_VERSION = 1
 BEGIN = "<!-- aoker:system-build -->"
 END = "<!-- /aoker:system-build -->"
 GUARD_COMMAND = "python .trae/skills/system-build/scripts/project_guard.py hook"
 RULE = """## AI 中台应用工作流
 
+新建时 Agent 自动生成系统名称、systemId、appId 和 PathPrefix，通过 Gitee API 创建独立私有仓库。
+不主动询问系统名称、路由名称、仓库地址、Kubernetes、Helm、命名空间、集群或部署地址。
+缺少负责人或部门时使用环境/登记信息及默认值，不阻塞生成代码。前后端复用同一个 systemId。
+用户端只生成代码、Dockerfile、自检、推送和上报 PathPrefix；中台自动处理全部部署与路由配置。
 涉及本项目开发、维护、构建或发布时，读取 `.trae/skills/system-build/SKILL.md`。
 从 `.aoker/app.json` 读取应用绑定，从 `.aoker/policy.json` 读取连接与工作流版本。
 每次开始任务、恢复压缩后的上下文或开启新对话时，执行

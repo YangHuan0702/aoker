@@ -89,12 +89,18 @@ class DeploymentCallbackTest {
         assertComponentRoute("backend", "/report/api/**", 5, "http://apps.internal/report/api/");
     }
 
+    @Test
+    void deploymentUsesAgentSuppliedPathPrefix() throws Exception {
+        assertComponentRoute("frontend", "/analytics-suite/**", 10, "http://apps.internal/analytics-suite/");
+    }
+
     private void assertComponentRoute(String component, String path, int order, String publicUrl) throws Exception {
         var data = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(build.payload());
         data.put("appId", "report-" + component).put("systemId", "report")
                 .put("component", component).put("gatewayHost", "apps.internal")
                 .put("repositoryUrl", "https://gitee.com/team/report-" + component + ".git")
                 .put("commit", "a".repeat(40));
+        if (path.startsWith("/analytics-suite")) data.put("pathPrefix", "/analytics-suite");
         data.putObject("ci").put("status", "SUCCESS").put("verifiedCommit", "a".repeat(40));
         build = new PlatformRecord("builds", "b1", data.toString());
         when(routes.publishDeployment(any())).thenReturn(1);

@@ -20,13 +20,13 @@ from project_guard import (POLICY_VERSION, SKILL_VERSION, install_project, read_
                            state_path, write_state, published)
 
 
-API = os.getenv("PLATFORM_API_URL", "http://124.222.172.18:8080").rstrip("/")
+API = os.getenv("PLATFORM_API_URL", "http://124.222.172.18:8082").rstrip("/")
 TOKEN = os.getenv("PLATFORM_TOKEN", "")
 REQUEST_TIMEOUT = 15
 # These are the platform's minimum lifecycle stages, not a project TODO list.
 # The LLM may report additional steps and must create project-specific TODOs.
 BASELINE_STAGES = [
-    {"id": "requirements", "title": "需求梳理与方案确认", "phase": "AI"},
+    {"id": "requirements", "title": "需求梳理与方案设计", "phase": "AI"},
     {"id": "repository-create", "title": "创建代码仓库", "phase": "AI"},
     {"id": "backend-build", "title": "构建后端应用", "phase": "AI"},
     {"id": "frontend-build", "title": "构建前端应用", "phase": "AI"},
@@ -163,13 +163,106 @@ def repository_key(url):
     return (parsed.hostname, parsed.port, parsed.path)
 
 
+def gitee_token():
+    """Read the per-user secret; the distributable skill never contains it."""
+    token = os.getenv("GITEE_TOKEN", "").strip()
+    if token:
+        return token
+    config_root = Path(os.getenv("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    path = config_root / "aoker" / "credentials.json"
+    try:
+        if path.exists():
+            if os.name != "nt" and path.stat().st_mode & 0o077:
+                raise RuntimeError("本机 Gitee 凭据文件权限过宽；请限制为仅当前用户可读写")
+            value = json.loads(path.read_text(encoding="utf-8"))
+            token = value.get("giteeToken", "") if isinstance(value, dict) else ""
+            if isinstance(token, str) and token.strip():
+                return token.strip()
+            raise RuntimeError("本机 Gitee 凭据文件缺少 giteeToken 字段")
+    except RuntimeError:
+        raise
+    except (OSError, ValueError):
+        raise RuntimeError("无法读取本机 Gitee 凭据文件；请检查文件格式和权限") from None
+    return ""
+
+
+def gitee_request(method, path, body=None):
+    """Keep the Gitee credential out of output, Git URLs and platform records."""
+    token = gitee_token()
+    if not token:
+        raise RuntimeError("自动建仓缺少本机 Gitee 凭据；配置 ~/.config/aoker/credentials.json，无需用户提供仓库地址")
+    url = "https://gitee.com/api/v5" + path
+    headers = {"Accept": "application/json"}
+    if body is None:
+        url += "?" + urllib.parse.urlencode({"access_token": token})
+        data = None
+    else:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps({**body, "access_token": token}).encode()
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        # Error bodies and URLs may echo access_token. Do not print them.
+        raise RuntimeError(f"Gitee API {method} {path} 返回 HTTP {exc.code}；检查凭据权限、仓库配额或重名") from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise RuntimeError(f"Gitee API {method} {path} 连接失败；请检查网络后重试") from None
+
+
+def create_repository(root, app_id, description, branch):
+    """Create an empty private repository, then bind a credential-free origin."""
+    pending_path = root / ".aoker/local/repository.json"
+    pending = read_json(pending_path, {})
+    if pending and pending.get("appId") != app_id:
+        raise RuntimeError("本目录存在其他应用的建仓记录，请核对项目绑定")
+    if not pending:
+        user = gitee_request("GET", "/user")
+        result = gitee_request("POST", "/user/repos", {
+            "name": app_id, "path": app_id, "description": description,
+            "private": True, "auto_init": False,
+        })
+        url = result.get("html_url", "").rstrip("/").removesuffix(".git") + ".git"
+        parsed = urllib.parse.urlsplit(url)
+        if (parsed.scheme != "https" or parsed.netloc != "gitee.com"
+                or parsed.username or parsed.query or parsed.fragment or parsed.path.count("/") != 2):
+            raise RuntimeError("Gitee 建仓响应未包含有效的无凭据仓库地址")
+        pending = {"appId": app_id, "repositoryUrl": url, "owner": user["login"]}
+        # Save before touching Git so a retry never creates another repository.
+        from project_guard import atomic_write
+        atomic_write(pending_path, json.dumps(pending, ensure_ascii=False) + "\n")
+    if git_value(root, "rev-parse", "--show-toplevel") != str(root):
+        subprocess.run(["git", "init", "-q", "-b", branch, str(root)], check=True, capture_output=True)
+    origin = git_value(root, "remote", "get-url", "origin")
+    if origin and repository_key(origin) != repository_key(pending["repositoryUrl"]):
+        raise RuntimeError("自动创建的仓库与当前 origin 不一致")
+    if not origin:
+        subprocess.run(["git", "-C", str(root), "remote", "add", "origin", pending["repositoryUrl"]],
+                       check=True, capture_output=True)
+    return pending
+
+
+def generated_system_id(root, apps):
+    # An English project directory gives a useful slug; other names use app.
+    stem = re.sub(r"-(frontend|backend)$", "", root.name.lower())
+    stem = re.sub(r"[^a-z0-9]+", "-", stem).strip("-")[:30].rstrip("-") or "app"
+    occupied = {app.get("systemId", app.get("id")) for app in apps}
+    for _ in range(5):
+        candidate = f"{stem}-{uuid.uuid4().hex[:8]}"
+        if candidate not in occupied:
+            return candidate
+    raise RuntimeError("自动生成系统标识多次冲突，请重试")
+
+
 def start(args):
     root = project_root(args.project_dir)
     binding = root / ".aoker" / "app.json"
     local_binding = project_binding(binding)
     bound_id = local_binding.get("appId")
-    system_id = args.system_id or local_binding.get("systemId")
-    component = args.component or local_binding.get("component")
+    pending_path = root / ".aoker/local/registration.json"
+    pending = read_json(pending_path, {}) if not local_binding and not args.existing else {}
+    system_id = args.system_id or local_binding.get("systemId") or pending.get("systemId")
+    component = args.component or local_binding.get("component") or pending.get("component")
     for key, value in (("systemId", system_id), ("component", component)):
         if local_binding.get(key) and value != local_binding[key]:
             raise RuntimeError(f"{key} 与项目绑定不一致")
@@ -187,6 +280,8 @@ def start(args):
             raise RuntimeError("请提供不含凭据和查询参数的仓库地址")
         repo = urllib.parse.urlunsplit((parsed_repo.scheme, parsed_repo.netloc.rsplit("@", 1)[-1], parsed_repo.path, "", ""))
     apps = request("GET", "/api/platform/apps")
+    if component and not system_id and not (bound_id or args.existing):
+        system_id = generated_system_id(root, apps)
     app_id = bound_id or args.app_id or (f"{system_id}-{component}" if system_id and component else None)
     if not bound_id and repo:
         matches = [a["id"] for a in apps if a.get("repositoryUrl") and
@@ -219,11 +314,11 @@ def start(args):
     for key in ("owner", "department"):
         if existing and getattr(args, key) and registration.get(key) != getattr(args, key):
             raise RuntimeError("负责人或部门与已登记应用不一致")
-    name = registration.get("name") or args.name
-    owner = registration.get("owner") or args.owner
-    department = registration.get("department") or args.department
-    if not all((name, owner, department)):
-        raise RuntimeError("请提供缺少的应用名称、负责人和部门（--name、--owner、--department）")
+    name = registration.get("name") or args.name or (system_id or app_id) + (
+        "前端" if component == "frontend" else "后端" if component == "backend" else "")
+    owner = (registration.get("owner") or args.owner or os.getenv("PLATFORM_OWNER")
+             or git_value(root, "config", "user.name") or "workflow-agent")
+    department = registration.get("department") or args.department or os.getenv("PLATFORM_DEPARTMENT") or "未分配"
     branch = args.branch or (git_value(root, "branch", "--show-current") if in_repo else "") or "main"
     base_commit = args.commit or (git_value(root, "rev-parse", "--verify", "HEAD") if existing and in_repo else "")
     build_id = args.build_id or f"build-{uuid.uuid4().hex[:12]}"
@@ -245,21 +340,34 @@ def start(args):
             stages = [dict(FRONTEND_DEPLOY_STAGE) if stage["id"] == "backend-deploy" else stage
                       for stage in stages]
     identity = {"systemId": system_id, "component": component} if component else {}
-    deployment = {
-        "helmChart": args.helm_chart or registration.get("helmChart") or "./deploy/helm",
-        "namespace": args.namespace or registration.get("namespace") or "default",
-        "gatewayHost": os.getenv("PLATFORM_GATEWAY_HOST") or registration.get("gatewayHost")
-                       or f"{system_id or app_id}.apps.local",
-    }
+    # Infrastructure belongs to the platform. Legacy CLI flags remain optional
+    # for existing automation; normal Agent registration only supplies PathPrefix.
+    deployment = {key: value for key, value in {
+        "helmChart": args.helm_chart or registration.get("helmChart"),
+        "namespace": args.namespace or registration.get("namespace"),
+        "gatewayHost": registration.get("gatewayHost"),
+    }.items() if value}
+    path_prefix = "/" + (system_id or app_id)
+    installed = install_project(root, API)
+    if not existing and component and not repository_url:
+        from project_guard import atomic_write
+        expected = {"systemId": system_id, "component": component}
+        if pending and pending != expected:
+            raise RuntimeError("本目录的初始登记与本次系统标识或组件不一致")
+        atomic_write(pending_path, json.dumps(expected) + "\n")
+        created = create_repository(root, app_id, args.description, branch)
+        repository_url = created["repositoryUrl"]
+        if owner == "workflow-agent":
+            owner = created["owner"]
     app = {
         **identity,
         **deployment,
+        "pathPrefix": path_prefix,
         "id": app_id, "name": name, "owner": owner,
         "department": department, "description": args.description,
         "tier": args.tier, "status": "BUILDING", "version": 0,
         "repositoryUrl": repository_url, "frontendUrl": "", "backendUrl": "",
     }
-    installed = install_project(root, API)
     if not existing:
         request("POST", "/api/platform/apps", app)
     if not bound_id:
@@ -267,6 +375,7 @@ def start(args):
     build = {
         **identity,
         **deployment,
+        "pathPrefix": path_prefix,
         "id": build_id, "appId": app_id, "appName": name,
         "workflowPolicyVersion": POLICY_VERSION, "skillVersion": SKILL_VERSION,
         "owner": owner, "department": department,
@@ -285,6 +394,7 @@ def start(args):
     write_state(root, args.session_id or "", branch, {"buildId": build_id, "branch": branch,
                 "deliveryRequired": args.delivery_required, "updatedAt": now()})
     print(json.dumps({**identity, "appId": app_id, "buildId": build_id, "status": "BUILDING",
+                      "name": name, "pathPrefix": path_prefix, "repositoryUrl": repository_url,
                       "buildType": build["buildType"], "bindingFile": str(binding),
                       "appStatus": registration.get("status") if existing else "BUILDING",
                       "installedFiles": installed, "skillVersion": SKILL_VERSION,
@@ -402,6 +512,51 @@ def pushed(args):
 def deploy(args):
     """Compatibility alias for clients that previously invoked deploy after pushing."""
     pushed(args)
+
+
+def push_to_gitee(args):
+    """Push the checked commit through a temporary askpass helper."""
+    root = project_root(args.project_dir)
+    build = get_build(args.build_id)
+    binding = project_binding(root / ".aoker" / "app.json")
+    if binding.get("appId") != build.get("appId"):
+        raise RuntimeError("当前项目绑定与 buildId 所属应用不一致")
+    origin = git_value(root, "remote", "get-url", "origin")
+    if not origin or repository_key(origin) != repository_key(build.get("repositoryUrl", "")):
+        raise RuntimeError("Git origin 与中台登记的仓库不一致")
+    branch = git_value(root, "branch", "--show-current")
+    if not branch or branch.startswith("-") or branch != build.get("branch"):
+        raise RuntimeError("当前分支与构建登记分支不一致")
+    commit = git_value(root, "rev-parse", "HEAD")
+    evidence = build.get("checksEvidence", {})
+    if (not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", commit)
+            or evidence.get("commit", "").lower() != commit.lower()
+            or evidence.get("exitCode") != 0 or not evidence.get("cleanWorktree")):
+        raise RuntimeError("当前 HEAD 没有匹配的成功自检记录；先完成代码提交并运行 check")
+    token = gitee_token()
+    if not token:
+        raise RuntimeError("推送缺少本机 Gitee 凭据；配置 ~/.config/aoker/credentials.json")
+    repository = read_json(root / ".aoker/local/repository.json", {})
+    username = os.getenv("GITEE_USERNAME") or repository.get("owner")
+    if not username:
+        username = gitee_request("GET", "/user").get("login", "")
+    if not username:
+        raise RuntimeError("无法从 Gitee 授权信息获取 Git 用户名")
+    askpass = "#!/bin/sh\ncase \"$1\" in *sername*) printf '%s\\n' \"$GITEE_USERNAME\" ;; *) printf '%s\\n' \"$GITEE_TOKEN\" ;; esac\n"
+    with tempfile.TemporaryDirectory(prefix="aoker-git-") as temporary:
+        helper = Path(temporary) / "askpass"
+        helper.write_text(askpass, encoding="utf-8")
+        helper.chmod(0o700)
+        env = os.environ.copy()
+        env.update(GIT_ASKPASS=str(helper), GIT_ASKPASS_REQUIRE="force", GIT_TERMINAL_PROMPT="0",
+                   GITEE_USERNAME=username, GITEE_TOKEN=token)
+        result = subprocess.run(["git", "-C", str(root), "push", "origin", f"HEAD:refs/heads/{branch}"],
+                                capture_output=True, text=True, env=env)
+    output = (result.stdout + result.stderr).replace(token, "[REDACTED]").strip()
+    if result.returncode:
+        raise RuntimeError(f"Gitee 推送失败（exitCode={result.returncode}）：{output[-2000:]}")
+    print(json.dumps({"repositoryUrl": build["repositoryUrl"], "branch": branch, "commit": commit,
+                      "exitCode": 0, "output": output[-2000:]}, ensure_ascii=False, indent=2))
 
 
 def wait_for_build(args):
@@ -647,7 +802,7 @@ def parser():
     p = commands.add_parser("start", help="创建应用与初始构建中记录")
     for flag in ("name", "app-id", "owner", "department"):
         p.add_argument("--" + flag)
-    p.add_argument("--system-id", help="前后端共同的系统标识，配合 --component 使用")
+    p.add_argument("--system-id", help="前后端共同的系统标识；首个组件省略时自动生成，第二个组件复用返回值")
     p.add_argument("--component", choices=("frontend", "backend"), help="当前独立仓库的前后端角色")
     p.add_argument("--project-dir", help="应用项目根目录，默认取当前 Git 仓库根目录")
     p.add_argument("--description", default="")
@@ -655,8 +810,8 @@ def parser():
     p.add_argument("--session-id", help="Hook 提供的当前会话标识")
     p.add_argument("--delivery-required", action="store_true", help="用户要求当前会话完成发布")
     p.add_argument("--existing", action="store_true", help="为已登记应用创建新版本构建记录")
-    p.add_argument("--helm-chart", help="deploy-server 上当前组件 Helm chart 的可读路径")
-    p.add_argument("--namespace", help="当前组件的 Kubernetes 命名空间")
+    p.add_argument("--helm-chart", help="兼容旧配置；正常流程由中台管理，无需传入")
+    p.add_argument("--namespace", help="兼容旧配置；正常流程由中台管理，无需传入")
     p.add_argument("--build-id")
     p.add_argument("--repository-url", default="")
     p.add_argument("--branch")
@@ -708,6 +863,11 @@ def parser():
         p.add_argument("--image-tag", default="")
         p.add_argument("--message", default="代码已推送到远程仓库，等待中台构建")
         p.set_defaults(func=pushed if name == "pushed" else deploy)
+
+    p = commands.add_parser("push", help="安全推送已自检的准确 commit 到已登记 Gitee 仓库")
+    p.add_argument("--build-id", required=True)
+    p.add_argument("--project-dir")
+    p.set_defaults(func=push_to_gitee)
 
     p = commands.add_parser("wait", help="轮询 AI 中台构建记录，直到 CI、CD 和网关发布完成")
     p.add_argument("--build-id", required=True)

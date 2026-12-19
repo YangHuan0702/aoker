@@ -78,8 +78,8 @@ if(page==='apps')content=<Card>{filters}<Table rowKey="id" dataSource={visibleAp
    <Paragraph>将完整目录及 scripts 一起交给用户安装到 LLM 工作区。Skill 为前端和后端生成独立 Git 仓库，各自登记应用、上报阶段、维护 TODO 并提交构建，通过共同的 systemId 关联。</Paragraph>
   </Card>
   <Card title="中台上报脚本">
-   <pre>{'python skills/build-system/scripts/platform_workflow.py start --project-dir ./project-slug-frontend --system-id project-slug --component frontend --name "项目前端" --owner user.id --department 部门 --repository-url https://gitee.com/company/project-slug-frontend.git'}</pre>
-   <Paragraph>前端使用 --component frontend，后端使用 --component backend，共用 --system-id。每个仓库保存自己的 .aoker/app.json，并使用对应 buildId。通过 PLATFORM_API_URL、PLATFORM_TOKEN 和 PLATFORM_GATEWAY_HOST 配置连接。</Paragraph>
+   <pre>{'python skills/build-system/scripts/platform_workflow.py start --project-dir ./project-slug-backend --component backend'}</pre>
+   <Paragraph>Agent 自动生成系统名称、systemId 和 PathPrefix，通过 Gitee API 创建独立私有仓库。前端复用后端返回的 systemId，每个仓库保存自己的 .aoker/app.json 和 buildId。运行环境配置 PLATFORM_API_URL 和 PLATFORM_TOKEN；Gitee 凭据由脚本读取用户电脑的 ~/.config/aoker/credentials.json。用户无需提供路由名称、仓库地址或 Kubernetes 参数。部署与网关发布由中台接管。</Paragraph>
   </Card>
   <Card title="项目规则与会话恢复">
    <pre>{'python .trae/skills/system-build/scripts/platform_workflow.py resume --project-dir .'}</pre>

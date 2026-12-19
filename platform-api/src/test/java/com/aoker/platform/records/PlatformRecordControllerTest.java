@@ -43,6 +43,38 @@ class PlatformRecordControllerTest {
     }
 
     @Test
+    void buildInheritsRegisteredPathPrefixAndRejectsDifferentPrefix() throws Exception {
+        app = new PlatformRecord("apps", "report-frontend", """
+                {"id":"report-frontend","systemId":"report","component":"frontend",
+                 "repositoryUrl":"https://gitee.com/team/report-frontend.git","pathPrefix":"/reports"}
+                """);
+        when(records.findOne("apps", "report-frontend")).thenReturn(app);
+        JsonNode created = controller.create("builds", json.readTree("""
+                {"id":"b1","appId":"report-frontend"}
+                """));
+        assertEquals("/reports", created.path("pathPrefix").asText());
+        assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class, () ->
+                controller.create("builds", json.readTree("""
+                        {"id":"b2","appId":"report-frontend","pathPrefix":"/other"}
+                        """))).getStatusCode());
+    }
+
+    @Test
+    void componentRegistrationAcceptsAndProtectsPathPrefix() throws Exception {
+        JsonNode created = controller.create("apps", json.readTree("""
+                {"id":"report-backend","systemId":"report","component":"backend",
+                 "pathPrefix":"/reports","status":"BUILDING"}
+                """));
+        assertEquals("/reports", created.path("pathPrefix").asText());
+        when(records.findOne("apps", "report-backend"))
+                .thenReturn(new PlatformRecord("apps", "report-backend", created.toString()));
+        when(records.lockOne("apps", "report-backend"))
+                .thenReturn(new PlatformRecord("apps", "report-backend", created.toString()));
+        assertThrows(ResponseStatusException.class, () -> controller.patch("apps", "report-backend",
+                json.readTree("{\"pathPrefix\":\"/changed\"}")));
+    }
+
+    @Test
     void buildRejectsDifferentSystemComponentRepositoryAndUnknownApp() throws Exception {
         for (String extra : List.of("\"systemId\":\"other\"", "\"component\":\"backend\"",
                 "\"repositoryUrl\":\"https://gitee.com/team/other.git\"")) {

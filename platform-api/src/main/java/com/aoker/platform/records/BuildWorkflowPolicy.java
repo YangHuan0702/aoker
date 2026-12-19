@@ -92,6 +92,7 @@ public final class BuildWorkflowPolicy {
     public static void checkAppPatch(JsonNode stored, JsonNode candidate) {
         if (!stored.hasNonNull("component")) return;
         for (String field : RELEASE_FIELDS) unchanged(stored, candidate, field);
+        unchanged(stored, candidate, "pathPrefix");
         if (!stored.path("status").equals(candidate.path("status"))
                 && !Set.of("BUILDING", "RUNNING", "OFFLINE", "ARCHIVED").contains(candidate.path("status").asText())) {
             conflict("Application publication status is pipeline-owned");
@@ -107,6 +108,11 @@ public final class BuildWorkflowPolicy {
             if (!Set.of("version").contains(field) && !app.path(field).asText("").isBlank()) {
                 conflict("Application release fields are pipeline-owned");
             }
+        }
+        String pathPrefix = app.path("pathPrefix").asText("");
+        if (!pathPrefix.isEmpty() && (!pathPrefix.matches("/[a-z0-9](?:[a-z0-9/-]*[a-z0-9])?")
+                || pathPrefix.contains("//") || pathPrefix.contains(".."))) {
+            conflict("Invalid application pathPrefix");
         }
     }
 

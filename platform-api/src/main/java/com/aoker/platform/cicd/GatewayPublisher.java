@@ -42,7 +42,12 @@ public class GatewayPublisher {
         }
         boolean backend = "backend".equals(component);
         String routeId = "app-" + appId;
-        String routePath = "/" + systemId + (backend ? "/api/**" : "/**");
+        String pathPrefix = build.path("pathPrefix").asText("/" + systemId);
+        if (!pathPrefix.matches("/[a-z0-9](?:[a-z0-9/-]*[a-z0-9])?")
+                || pathPrefix.contains("//") || pathPrefix.contains("..")) {
+            throw new IllegalStateException("Invalid gateway pathPrefix");
+        }
+        String routePath = pathPrefix + (backend ? "/api/**" : "/**");
         String host = build.path("gatewayHost").asText(systemId + ".apps.local");
         String uri = "http://" + appId + "." + build.path("namespace").asText("default") + ".svc:80";
         GatewayRoute route = new GatewayRoute(routeId, host, routePath, uri, backend ? 5 : 10,
@@ -50,7 +55,7 @@ public class GatewayPublisher {
         if (routes.publishDeployment(route) == 0) {
             throw new IllegalStateException("Gateway route publication failed");
         }
-        String publicUrl = "http://" + host + "/" + systemId + (backend ? "/api/" : "/");
+        String publicUrl = "http://" + host + pathPrefix + (backend ? "/api/" : "/");
         build.put("routeId", routeId).put("routePath", routePath).put("publicUrl", publicUrl)
                 .put("serviceUri", uri);
         PipelineSupport.step(build, "gateway-publish", "发布网关路由")
