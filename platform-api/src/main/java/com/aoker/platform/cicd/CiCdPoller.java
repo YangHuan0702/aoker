@@ -187,6 +187,17 @@ public class CiCdPoller {
             save(build);
             return;
         }
+        if (!buildUrl.isBlank()) {
+            String actualType = reportedProjectType(response);
+            String expectedType = build.path("component").asText();
+            ci.put("actualProjectType", actualType);
+            if (!Set.of("backend", "frontend").contains(expectedType) || !expectedType.equals(actualType)) {
+                PipelineSupport.fail(build, "CI", "Jenkins 实际构建参数 PROJECT_TYPE="
+                        + (actualType.isBlank() ? "缺失" : actualType) + "，与应用类别 " + expectedType + " 不一致");
+                save(build);
+                return;
+            }
+        }
         if (response.path("cancelled").asBoolean()) {
             PipelineSupport.fail(build, "CI", "Jenkins 排队任务已取消");
         } else if (buildUrl.isBlank() && response.has("executable")) {
@@ -213,6 +224,15 @@ public class CiCdPoller {
             }
         }
         save(build);
+    }
+
+    private String reportedProjectType(JsonNode response) {
+        for (JsonNode action : response.path("actions")) {
+            for (JsonNode parameter : action.path("parameters")) {
+                if ("PROJECT_TYPE".equals(parameter.path("name").asText())) return parameter.path("value").asText();
+            }
+        }
+        return "";
     }
 
     private String verifiedCommit(JsonNode response, String expected) {

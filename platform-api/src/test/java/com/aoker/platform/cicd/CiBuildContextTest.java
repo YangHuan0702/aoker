@@ -63,8 +63,9 @@ class CiBuildContextTest {
         var saved = json.readTree(build.payload());
         assertEquals("report", saved.at("/ci/systemId").asText());
         assertEquals("report-backend", saved.at("/ci/appId").asText());
+        assertEquals("backend", saved.at("/ci/projectType").asText());
         assertEquals("CI_QUEUED", saved.path("status").asText());
-        verify(jenkins).trigger(Map.of("GIT_URL", REPOSITORY, "GIT_BRANCH", "main", "APP_NAME", "report-backend", "IMAGE_TAG", "v1", "GIT_COMMIT", "a".repeat(40)));
+        verify(jenkins).trigger(Map.of("GIT_URL", REPOSITORY, "GIT_BRANCH", "main", "APP_NAME", "report-backend", "IMAGE_TAG", "v1", "GIT_COMMIT", "a".repeat(40), "PROJECT_TYPE", "backend"));
         assertThrows(ResponseStatusException.class, () -> controller.trigger("b1", "Bearer api", request));
         verifyNoMoreInteractions(jenkins);
     }
@@ -99,8 +100,8 @@ class CiBuildContextTest {
 
     @Test
     void missingOrDifferentJenkinsCommitPreventsDeployment() throws Exception {
-        for (String response : List.of("{\"building\":false,\"result\":\"SUCCESS\"}",
-                "{\"building\":false,\"result\":\"SUCCESS\",\"actions\":[{\"lastBuiltRevision\":{\"SHA1\":\"" + "b".repeat(40) + "\"}}]}")) {
+        for (String response : List.of("{\"building\":false,\"result\":\"SUCCESS\",\"actions\":[{\"parameters\":[{\"name\":\"PROJECT_TYPE\",\"value\":\"backend\"}]}]}",
+                "{\"building\":false,\"result\":\"SUCCESS\",\"actions\":[{\"lastBuiltRevision\":{\"SHA1\":\"" + "b".repeat(40) + "\"}},{\"parameters\":[{\"name\":\"PROJECT_TYPE\",\"value\":\"backend\"}]}]}")) {
             ObjectNode data = (ObjectNode) json.readTree(build.payload());
             data.put("status", "CI_RUNNING");
             data.putObject("ci").put("buildUrl", "http://jenkins/job/1/").put("imageTag", "v1");
@@ -110,6 +111,31 @@ class CiBuildContextTest {
             CdParameters cdParameters = new CdParameters("124.222.172.18:80", "library", "default", 1, 80, 8080, 0);
             new CiCdPoller(records, jenkins, cdParameters, json, identity, mock(GatewayPublisher.class), mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
             assertEquals("CI_FAILED", json.readTree(build.payload()).path("status").asText());
+            verify(jenkins, never()).triggerCd(anyMap());
+        }
+    }
+
+    @Test
+    void missingOrWrongJenkinsProjectTypePreventsDeployment() throws Exception {
+        ObjectNode original = (ObjectNode) json.readTree(build.payload());
+        for (String actualType : List.of("", "frontend")) {
+            ObjectNode data = original.deepCopy();
+            data.put("status", "CI_RUNNING");
+            data.putObject("ci").put("buildUrl", "http://jenkins/job/1/").put("imageTag", "v1");
+            build = new PlatformRecord("builds", "b1", data.toString());
+            when(records.findAll("builds")).thenReturn(List.of(build));
+            ObjectNode response = json.createObjectNode().put("building", false).put("result", "SUCCESS");
+            var actions = response.putArray("actions");
+            actions.addObject().putObject("lastBuiltRevision").put("SHA1", "a".repeat(40));
+            if (!actualType.isBlank()) actions.addObject().putArray("parameters").addObject()
+                    .put("name", "PROJECT_TYPE").put("value", actualType);
+            when(jenkins.get(anyString())).thenReturn(new JenkinsClient.Result(200, null, response.toString()));
+            var parameters = new CdParameters("124.222.172.18:80", "library", "default", 1, 80, 8080, 0);
+            new CiCdPoller(records, jenkins, parameters, json, identity, mock(GatewayPublisher.class),
+                    mock(org.springframework.transaction.PlatformTransactionManager.class)).poll();
+            var saved = json.readTree(build.payload());
+            assertEquals("CI_FAILED", saved.path("status").asText());
+            assertTrue(saved.path("failure").asText().contains("PROJECT_TYPE="));
             verify(jenkins, never()).triggerCd(anyMap());
         }
     }
@@ -144,7 +170,7 @@ class CiBuildContextTest {
         data.putObject("ci").put("buildUrl", "http://jenkins/job/1/").put("imageTag", "backend-v1");
         build = new PlatformRecord("builds", "b1", data.toString());
         when(records.findAll("builds")).thenReturn(List.of(build));
-        when(jenkins.get(anyString())).thenReturn(new JenkinsClient.Result(200, null, "{\"building\":false,\"result\":\"SUCCESS\",\"actions\":[{\"lastBuiltRevision\":{\"SHA1\":\"" + "a".repeat(40) + "\"}}]}"));
+        when(jenkins.get(anyString())).thenReturn(new JenkinsClient.Result(200, null, "{\"building\":false,\"result\":\"SUCCESS\",\"actions\":[{\"lastBuiltRevision\":{\"SHA1\":\"" + "a".repeat(40) + "\"}},{\"parameters\":[{\"name\":\"PROJECT_TYPE\",\"value\":\"backend\"}]}]}"));
         CdParameters cdParameters = new CdParameters("124.222.172.18:80", "library", "default", 1, 80, 8080, 0);
         when(jenkins.triggerCd(anyMap())).thenReturn(new JenkinsClient.Result(201, "http://jenkins/queue/cd/", "queued"));
         var poller = new CiCdPoller(records, jenkins, cdParameters, json, identity, mock(GatewayPublisher.class), mock(org.springframework.transaction.PlatformTransactionManager.class));

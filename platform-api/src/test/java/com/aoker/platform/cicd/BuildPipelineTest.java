@@ -105,6 +105,7 @@ class BuildPipelineTest {
         persist(pending);
         controller.pushed("b1", "Bearer agent", push(COMMIT));
         assertEquals("CI_PENDING", build().path("status").asText());
+        assertEquals("frontend", build().at("/ci/projectType").asText());
         assertEquals("SUCCESS", PipelineSupport.step(build(), "gitee-push", "push").path("status").asText());
         String submittedAt = build().path("pipelineSubmittedAt").asText();
         assertFalse(submittedAt.isBlank());
@@ -132,10 +133,11 @@ class BuildPipelineTest {
         controller.pushed("b1", "Bearer agent", push(COMMIT));
         poller.poll();
         assertEquals("CI_QUEUED", build().path("status").asText());
+        verify(jenkins).trigger(argThat(parameters -> "frontend".equals(parameters.get("PROJECT_TYPE"))));
         when(jenkins.get(contains("queue"))).thenReturn(new JenkinsClient.Result(200, null,
                 "{\"executable\":{\"url\":\"http://jenkins/job/2/\",\"number\":2}}"));
         when(jenkins.get(contains("job"))).thenReturn(new JenkinsClient.Result(200, null,
-                "{\"building\":false,\"result\":\"SUCCESS\",\"actions\":[{\"lastBuiltRevision\":{\"SHA1\":\"" + COMMIT + "\"}}]}"));
+                "{\"building\":false,\"result\":\"SUCCESS\",\"actions\":[{\"lastBuiltRevision\":{\"SHA1\":\"" + COMMIT + "\"}},{\"parameters\":[{\"name\":\"PROJECT_TYPE\",\"value\":\"frontend\"}]}]}"));
         poller.poll();
         assertEquals("CI_RUNNING", build().path("status").asText());
         poller.poll();
@@ -167,7 +169,8 @@ class BuildPipelineTest {
         assertEquals("old-build", build().at("/pipelineAttempts/0/ci/buildUrl").asText());
         assertThrows(ResponseStatusException.class, () -> retries.retry("b1"));
         poller.poll();
-        verify(jenkins).trigger(argThat(parameters -> COMMIT.equals(parameters.get("GIT_COMMIT")) && "v2".equals(parameters.get("IMAGE_TAG"))));
+        verify(jenkins).trigger(argThat(parameters -> COMMIT.equals(parameters.get("GIT_COMMIT")) && "v2".equals(parameters.get("IMAGE_TAG"))
+                && "frontend".equals(parameters.get("PROJECT_TYPE"))));
     }
 
     @Test

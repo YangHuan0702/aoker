@@ -46,17 +46,28 @@ final class PipelineSupport {
                 "GIT_BRANCH", ci.path("gitBranch").asText(build.path("branch").asText("main")),
                 "GIT_COMMIT", build.path("commit").asText(),
                 "APP_NAME", ci.path("appName").asText(build.path("appId").asText()),
-                "IMAGE_TAG", ci.path("imageTag").asText(build.path("imageTag").asText()));
+                "IMAGE_TAG", ci.path("imageTag").asText(build.path("imageTag").asText()),
+                "PROJECT_TYPE", projectType(build));
+    }
+
+    private static String projectType(JsonNode build) {
+        String component = build.path("component").asText();
+        if (!Set.of("backend", "frontend").contains(component)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Jenkins PROJECT_TYPE requires application component backend or frontend");
+        }
+        return component;
     }
 
     static void queueCi(ObjectNode build) {
+        String projectType = projectType(build);
         String appName = build.path("ci").path("appName").asText(build.path("appId").asText());
         build.remove("cd");
         build.putObject("ci").put("status", "PENDING").put("attemptId", UUID.randomUUID().toString())
                 .put("gitUrl", build.path("repositoryUrl").asText()).put("gitBranch", build.path("branch").asText("main"))
                 .put("appName", appName).put("imageTag", build.path("imageTag").asText())
                 .put("commit", build.path("commit").asText()).put("appId", build.path("appId").asText())
-                .put("systemId", build.path("systemId").asText());
+                .put("systemId", build.path("systemId").asText()).put("projectType", projectType);
         build.put("status", "CI_PENDING");
         resetStep(build, "ci-build", "Jenkins CI 构建");
         resetStep(build, deploymentStep(build), "Jenkins CD 部署");

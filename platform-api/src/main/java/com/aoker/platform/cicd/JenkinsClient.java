@@ -1,5 +1,7 @@
 package com.aoker.platform.cicd;
 
+import com.fasterxml.jackson.databind.JsonNode;
+
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -33,7 +35,25 @@ public class JenkinsClient {
     }
 
     public Result trigger(Map<String, String> parameters) {
+        String projectType = parameters.get("PROJECT_TYPE");
+        if (!"backend".equals(projectType) && !"frontend".equals(projectType)) {
+            throw new IllegalArgumentException("Jenkins CI PROJECT_TYPE must be backend or frontend");
+        }
+        verifyProjectTypeParameter();
         return trigger(buildUri, parameters);
+    }
+
+    private void verifyProjectTypeParameter() {
+        URI metadataUri = buildUri.resolve("api/json?tree=property%5BparameterDefinitions%5Bname%5D%5D");
+        JsonNode metadata = http.get().uri(metadataUri).headers(this::authenticate).retrieve().body(JsonNode.class);
+        if (metadata != null) {
+            for (JsonNode property : metadata.path("property")) {
+                for (JsonNode parameter : property.path("parameterDefinitions")) {
+                    if ("PROJECT_TYPE".equals(parameter.path("name").asText())) return;
+                }
+            }
+        }
+        throw new IllegalStateException("Jenkins CI 任务尚未注册 PROJECT_TYPE 参数，请在任务配置中声明参数后重试，避免使用默认后端构建");
     }
 
     public Result triggerCd(Map<String, String> parameters) {

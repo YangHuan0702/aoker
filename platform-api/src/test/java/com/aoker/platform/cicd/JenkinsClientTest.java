@@ -25,6 +25,7 @@ class JenkinsClientTest {
     private HttpServer server;
     private String baseUrl;
     private int responseStatus = 201;
+    private boolean projectTypeRegistered = true;
 
     @BeforeEach
     void startServer() throws Exception {
@@ -35,8 +36,12 @@ class JenkinsClientTest {
                     exchange.getRequestHeaders().getFirst("Content-Type"),
                     new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
             if (exchange.getRequestMethod().equals("POST")) exchange.getResponseHeaders().add("Location", "/queue/item/1/");
-            byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
-            exchange.sendResponseHeaders(responseStatus, body.length);
+            boolean metadata = exchange.getRequestURI().getPath().equals("/job/common-ci/api/json");
+            String response = metadata && projectTypeRegistered
+                    ? "{\"property\":[{\"parameterDefinitions\":[{\"name\":\"PROJECT_TYPE\"}]}]}" : "{}";
+            byte[] body = response.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(metadata && responseStatus == 201 ? 200 : responseStatus, body.length);
             exchange.getResponseBody().write(body);
             exchange.close();
         });
@@ -61,11 +66,15 @@ class JenkinsClientTest {
     void triggerUsesParameterizedEndpointBasicAuthenticationAndEncodedForm() {
         Map<String, String> parameters = Map.of("GIT_URL", "https://gitee.com/team/report.git?x=a&label=中文",
                 "GIT_BRANCH", "feature/csv + export", "GIT_COMMIT", "a".repeat(40),
-                "APP_NAME", "report-frontend", "IMAGE_TAG", "v2");
+                "APP_NAME", "report-frontend", "IMAGE_TAG", "v2", "PROJECT_TYPE", "frontend");
         JenkinsClient.Result result = client("/job/common-ci/buildWithParameters").trigger(parameters);
         assertEquals(201, result.status());
         assertEquals(baseUrl + "/queue/item/1/", result.location());
-        Request request = requests.getFirst();
+        assertEquals(2, requests.size());
+        assertEquals("GET", requests.getFirst().method());
+        assertTrue(requests.getFirst().path().startsWith("/job/common-ci/api/json?tree="));
+        assertEquals(authorization(), requests.getFirst().authorization());
+        Request request = requests.getLast();
         assertEquals("POST", request.method());
         assertEquals("/job/common-ci/buildWithParameters", request.path());
         assertEquals(authorization(), request.authorization());
@@ -81,9 +90,37 @@ class JenkinsClientTest {
     }
 
     @Test
+    void unregisteredProjectTypePreventsBuildSubmission() {
+        projectTypeRegistered = false;
+        IllegalStateException error = assertThrows(IllegalStateException.class,
+                () -> client("/job/common-ci/buildWithParameters").trigger(Map.of("PROJECT_TYPE", "frontend")));
+        assertTrue(error.getMessage().contains("尚未注册 PROJECT_TYPE"));
+        assertEquals(1, requests.size());
+        assertEquals("GET", requests.getFirst().method());
+    }
+
+    @Test
+    void missingOrInvalidProjectTypeDoesNotContactJenkins() {
+        for (Map<String, String> parameters : List.of(Map.<String, String>of(), Map.of("PROJECT_TYPE", "Backend"))) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> client("/job/common-ci/buildWithParameters").trigger(parameters));
+        }
+        assertTrue(requests.isEmpty());
+    }
+
+    @Test
+    void projectTypeIsCheckedAgainAfterJobConfigurationChanges() {
+        JenkinsClient client = client("/job/common-ci/buildWithParameters");
+        client.trigger(Map.of("PROJECT_TYPE", "frontend"));
+        projectTypeRegistered = false;
+        assertThrows(IllegalStateException.class, () -> client.trigger(Map.of("PROJECT_TYPE", "frontend")));
+        assertEquals(1, requests.stream().filter(request -> request.method().equals("POST")).count());
+    }
+
+    @Test
     void oldBuildEndpointIsNormalized() {
-        client("/job/common-ci/build").trigger(Map.of("APP_NAME", "report"));
-        assertEquals("/job/common-ci/buildWithParameters", requests.getFirst().path());
+        client("/job/common-ci/build").trigger(Map.of("APP_NAME", "report", "PROJECT_TYPE", "backend"));
+        assertEquals("/job/common-ci/buildWithParameters", requests.getLast().path());
     }
 
     @Test
@@ -105,7 +142,7 @@ class JenkinsClientTest {
         for (String[] credentials : List.of(new String[]{"", TOKEN}, new String[]{USER, ""})) {
             JenkinsClient client = new JenkinsClient(RestClient.builder(), baseUrl + "/job/common-ci/buildWithParameters", baseUrl + "/job/common-cd/buildWithParameters",
                     credentials[0], credentials[1]);
-            assertThrows(IllegalStateException.class, () -> client.trigger(Map.of("APP_NAME", "report")));
+            assertThrows(IllegalStateException.class, () -> client.trigger(Map.of("APP_NAME", "report", "PROJECT_TYPE", "backend")));
         }
         assertTrue(requests.isEmpty());
     }
@@ -121,7 +158,7 @@ class JenkinsClientTest {
     void authenticationFailureIsReportedWithoutTokenInUrl() {
         responseStatus = 403;
         HttpClientErrorException error = assertThrows(HttpClientErrorException.class,
-                () -> client("/job/common-ci/buildWithParameters").trigger(Map.of("APP_NAME", "report")));
+                () -> client("/job/common-ci/buildWithParameters").trigger(Map.of("APP_NAME", "report", "PROJECT_TYPE", "backend")));
         assertEquals(403, error.getStatusCode().value());
         assertFalse(error.getMessage().contains(TOKEN));
         assertFalse(requests.getFirst().path().contains(TOKEN));

@@ -20,8 +20,8 @@ skills/build-system/                   分发给用户的新建与维护 Skill
 
 1. Agent 自动生成系统名称、systemId 和 PathPrefix，通过 Gitee API 为前后端创建独立私有仓库。首个组件调用 `start --component backend`，后续组件复用返回的 systemId；用户端仅生成代码、自检、推送和上报，中台自动完成 Kubernetes 部署及网关发布。
 2. Agent 对两个仓库各自调用 `pushed` 上报推送日志和 commit。AI 中台原子保存交接状态，后台自动向 Jenkins 发起构建，各自追踪 `buildId`、commit、镜像与 Jenkins CI/CD queue/build。
-3. 每个仓库使用自己的根目录 Dockerfile 和依赖文件。Jenkins CI 的 URL 编码表单参数为 `GIT_URL`、`GIT_BRANCH`、`GIT_COMMIT`、`APP_NAME`、`IMAGE_TAG`，其中 `APP_NAME` 分别为 `<系统标识>-frontend` 和 `<系统标识>-backend`。
-4. Jenkins 公共任务按 `GIT_COMMIT` 检出指定提交，并执行项目构建与检查。AI 中台查询 Jenkins queue/build 状态，从 Git SCM `lastBuiltRevision.SHA1` 核验实际构建的 commit。CI 成功且提交匹配后自动触发 Jenkins CD Pipeline。
+3. 每个仓库使用自己的根目录 Dockerfile 和依赖文件。Jenkins CI 的 URL 编码表单参数为 `GIT_URL`、`GIT_BRANCH`、`GIT_COMMIT`、`APP_NAME`、`IMAGE_TAG`、`PROJECT_TYPE`，`PROJECT_TYPE` 根据登记应用的 `component` 自动传入 `frontend` 或 `backend`，其中 `APP_NAME` 分别为 `<系统标识>-frontend` 和 `<系统标识>-backend`。
+4. Jenkins 公共任务按 `GIT_COMMIT` 检出指定提交，并执行项目构建与检查。中台触发前检查 Jenkins 任务已注册 `PROJECT_TYPE`，轮询时核对实际构建参数与应用类别一致，并从 Git SCM `lastBuiltRevision.SHA1` 核验实际构建的 commit。CI 成功且类别、提交均匹配后自动触发 Jenkins CD Pipeline。
 5. 中台向 `common-cd/buildWithParameters` 以 Basic 认证提交七个表单参数：`APP_NAME`、`IMAGE_TAG`、`HARBOR_HOST`、`HARBOR_PROJECT`、`NAMESPACE`、`REPLICAS`、`CONTAINER_PORT`。记录本次参数与 queue URL，持续查询 executable/build 直到任务结束；只有 `SUCCESS` 且 Jenkins 实际参数匹配才进入网关阶段。
 6. Jenkins CD 成功并核验参数后，AI 中台分别发布路由并把对应构建置为 `PUBLISHED`。页面使用 `/<系统标识>/`，API 使用 `/<系统标识>/api/`。后端路由优先，剥离系统前缀后保留 `/api/`。
 7. Agent 用 `wait` 每 5 秒查询 `/api/platform/builds/<buildId>`，只有 CI、CD 和网关都成功时才向用户报告发布成功。
@@ -34,7 +34,7 @@ CI/CD 请求参数、HTTP 响应、queue/build 地址、查询结果与异常保
 
 先准备 Node.js 20+、JDK 21、Maven 3.9+ 和 PostgreSQL。配置 `PLATFORM_TOKEN`、`JENKINS_URL`、`JENKINS_CD_URL`、`JENKINS_USERNAME`、`JENKINS_API_TOKEN`，启动平台 API、网关和前端。Agent 运行环境配置 `PLATFORM_API_URL` 和 `PLATFORM_TOKEN`。Gitee token 保存在用户电脑 `~/.config/aoker/credentials.json` 的 `giteeToken` 字段，该文件仅当前用户可读写，不放进仓库或日志。默认端口：平台 API `8080`、网关 `8081`、前端 `5173`；8080 被 Jenkins 占用时设置 `SERVER_PORT=8082`，前端默认代理到 8082。
 
-Jenkins 使用参数化构建接口 `http://124.222.172.18:8080/job/common-ci/buildWithParameters`。`JENKINS_USERNAME` 是 Jenkins 用户名，`JENKINS_API_TOKEN` 是该用户的 API Token；中台对构建触发及 queue/build 状态查询都发送 Basic 认证，以 URL 编码表单传递 `GIT_URL`、`GIT_BRANCH`、`GIT_COMMIT`、`APP_NAME`、`IMAGE_TAG`。旧环境变量 `JENKINS_TOKEN` 可作为用户 API Token 的兼容别名，原先的任务触发 token 不再适用。凭据仅通过运行环境或 Kubernetes Secret 提供。
+Jenkins 使用参数化构建接口 `http://124.222.172.18:8080/job/common-ci/buildWithParameters`。`JENKINS_USERNAME` 是 Jenkins 用户名，`JENKINS_API_TOKEN` 是该用户的 API Token；中台对构建触发及 queue/build 状态查询都发送 Basic 认证，以 URL 编码表单传递 `GIT_URL`、`GIT_BRANCH`、`GIT_COMMIT`、`APP_NAME`、`IMAGE_TAG`、`PROJECT_TYPE`。旧环境变量 `JENKINS_TOKEN` 可作为用户 API Token 的兼容别名，原先的任务触发 token 不再适用。凭据仅通过运行环境或 Kubernetes Secret 提供。修改 Pipeline 脚本新增参数后，还需确保任务的参数化配置已注册 `PROJECT_TYPE`；未注册时中台会阻止触发，避免 Jenkins 丢弃参数后使用 `backend` 默认值。
 
 在仓库根目录构建全部后端模块（platform-api、gateway）：
 
