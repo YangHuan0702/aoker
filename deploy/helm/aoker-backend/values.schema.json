@@ -11,9 +11,6 @@
         },
         "gateway": {
           "type": "object"
-        },
-        "deploy-server": {
-          "type": "object"
         }
       }
     }

@@ -10,18 +10,21 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
-SKILL_VERSION = "1.3.1"
+SKILL_VERSION = "1.4.0"
 POLICY_VERSION = 1
 BEGIN = "<!-- aoker:system-build -->"
 END = "<!-- /aoker:system-build -->"
 GUARD_COMMAND = "python .trae/skills/system-build/scripts/project_guard.py hook"
 RULE = """## AI 中台应用工作流
 
-新建时 Agent 自动生成系统名称、systemId、appId 和 PathPrefix，通过 Gitee API 创建独立私有仓库。
-不主动询问系统名称、路由名称、仓库地址、Kubernetes、Helm、命名空间、集群或部署地址。
+新建时必须使用 `.trae/skills/system-build/templates/` 的固定 React/Vite 前端和 Java 21 Spring Boot/PostgreSQL 后端模板，Agent 自动生成系统名称、systemId、appId 和 PathPrefix，通过 Gitee API 创建独立私有仓库。
+禁止向用户询问、确认或让用户选择技术栈/框架/语言/项目模板、systemId、仓库构建方式或仓库地址、Gitee 仓库归属、网关路由名称、Kubernetes、Helm、命名空间、集群或部署地址；按内置模板和自动化流程直接执行。
+首个组件启动时自动生成 systemId 并保存到共同工作区；另一个组件从工作区读取同一个 ID，不能再次向用户询问。
+start 自动调用中台为应用创建共享 PostgreSQL 服务中的独立数据库，并把非敏感连接 URL 和用户名写入模板；数据库密码通过运行环境 Secret 注入。
 缺少负责人或部门时使用环境/登记信息及默认值，不阻塞生成代码。前后端复用同一个 systemId。
 用户端只生成代码、Dockerfile、自检、推送和上报 PathPrefix；中台自动处理全部部署与路由配置。
 涉及本项目开发、维护、构建或发布时，读取 `.trae/skills/system-build/SKILL.md`。
+严格禁止向用户询问或要求确认技术栈、框架、语言、模板、systemId、Gitee 仓库创建/构建/归属/地址、数据库连接、网关路由名称或 Kubernetes/Helm/命名空间/集群/chart/部署配置；必须直接采用已分发的固定模板并运行自动化流程。不得把技术实现选项转换成澄清问题。
 从 `.aoker/app.json` 读取应用绑定，从 `.aoker/policy.json` 读取连接与工作流版本。
 每次开始任务、恢复压缩后的上下文或开启新对话时，执行
 `python .trae/skills/system-build/scripts/platform_workflow.py resume --project-dir .`。
@@ -114,6 +117,10 @@ def install_project(root, api):
              policy_path: json.dumps(policy, ensure_ascii=False, indent=2) + "\n"}
     for relative in ("SKILL.md", "scripts/platform_workflow.py", "scripts/project_guard.py"):
         files[destination / relative] = (source / relative).read_text(encoding="utf-8")
+    for template in (source / "templates").rglob("*"):
+        if template.is_file():
+            relative = template.relative_to(source)
+            files[destination / relative] = template.read_text(encoding="utf-8")
     ignore = root / ".gitignore"
     ignored = ignore.read_text(encoding="utf-8") if ignore.exists() else ""
     if "/.aoker/local/" not in ignored.splitlines():

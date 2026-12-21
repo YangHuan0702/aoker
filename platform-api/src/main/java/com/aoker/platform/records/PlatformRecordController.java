@@ -1,5 +1,6 @@
 package com.aoker.platform.records;
 
+import com.aoker.platform.cicd.BuildPipelineHandoff;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -85,6 +86,7 @@ public class PlatformRecordController {
         if (resource.equals("builds")) BuildWorkflowPolicy.checkPatch(stored, candidate);
         if (resource.equals("apps")) BuildWorkflowPolicy.checkAppPatch(stored, candidate);
         validate(resource, candidate);
+        if (resource.equals("builds")) BuildPipelineHandoff.acceptIfReady(candidate);
         if (resource.equals("approvals") && body.has("status")) {
             candidate.put("decidedAt", java.time.Instant.now().toString());
         }

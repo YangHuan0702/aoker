@@ -31,6 +31,11 @@ class WorkflowChecks(unittest.TestCase):
         output = patch("sys.stdout", new_callable=io.StringIO)
         output.start()
         self.addCleanup(output.stop)
+        config_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(config_directory.cleanup)
+        config = patch.dict(workflow.os.environ, {"XDG_CONFIG_HOME": config_directory.name})
+        config.start()
+        self.addCleanup(config.stop)
         self.mock = patch.object(workflow, "request", side_effect=self.request)
         self.mock.start()
         self.addCleanup(self.mock.stop)
@@ -48,6 +53,11 @@ class WorkflowChecks(unittest.TestCase):
                                       if all(build.get(key) == values[0] for key, values in scope.items())])
             return copy.deepcopy([self.app] if path.endswith("apps") else self.builds)
         self.writes.append((method, path, copy.deepcopy(body)))
+        if method == "POST" and path.startswith("/api/platform/databases/"):
+            system_id = path.rsplit("/", 1)[1]
+            return {"databaseName": "app_" + system_id.replace("-", "_"),
+                    "databaseUrl": "jdbc:postgresql://db.internal:5432/app_" + system_id.replace("-", "_"),
+                    "databaseUser": "aoker", "databasePasswordEnv": "DATABASE_PASSWORD"}
         if path == "/api/platform/apps":
             self.app = copy.deepcopy(body)
         elif path == "/api/platform/builds":
@@ -346,11 +356,16 @@ class WorkflowChecks(unittest.TestCase):
             self.assertNotIn(field, build)
             self.assertNotIn(field, self.app)
 
-    def test_maintenance_keeps_platform_managed_legacy_deployment_settings(self):
+    def test_maintenance_inherits_jenkins_cd_settings_and_ignores_legacy_chart(self):
         self.start_component("backend")
-        self.app.update(helmChart="/charts/report-backend", namespace="apps", gatewayHost="apps.internal")
+        self.app.update(helmChart="/charts/report-backend", namespace="apps", gatewayHost="apps.internal",
+                        containerPort=9090, servicePort=80, replicas=2, harborProject="library")
         self.run_command("start", "--existing")
-        self.assertEqual("/charts/report-backend", self.builds[-1]["helmChart"])
+        self.assertNotIn("helmChart", self.builds[-1])
+        self.assertEqual(9090, self.builds[-1]["containerPort"])
+        self.assertEqual(80, self.builds[-1]["servicePort"])
+        self.assertEqual(2, self.builds[-1]["replicas"])
+        self.assertEqual("library", self.builds[-1]["harborProject"])
         self.assertEqual("apps", self.builds[-1]["namespace"])
         self.assertEqual("apps.internal", self.builds[-1]["gatewayHost"])
 
@@ -379,6 +394,43 @@ class WorkflowChecks(unittest.TestCase):
         self.assertEqual(system_id, json.loads(self.binding.read_text())["systemId"])
         self.assertIn("/.aoker/local/", (self.project / ".gitignore").read_text())
         self.assertNotIn("helmChart", build)
+
+    def test_start_uses_fixed_template_and_provisions_application_database(self):
+        self.run_command("start", "--system-id", "demo-system", "--component", "backend",
+                         "--repository-url", "https://gitee.com/team/demo-system-backend.git")
+        build = self.builds[-1]
+        self.assertTrue((self.project / "pom.xml").is_file())
+        self.assertTrue((self.project / "Dockerfile").is_file())
+        self.assertTrue((self.project / "src/main/java/com/aoker/app/Application.java").is_file())
+        self.assertIn("app_demo_system", (self.project / "src/main/resources/application.yml").read_text())
+        self.assertIn("POST", [method for method, path, _ in self.writes if path == "/api/platform/databases/demo-system"])
+        self.assertEqual("backend-spring-boot", json.loads(
+            (self.project / ".aoker/local/template.json").read_text())["template"])
+        self.assertEqual("/demo-system", build["pathPrefix"])
+
+    def test_sibling_component_reuses_generated_system_id_without_prompt(self):
+        workspace = self.project
+        backend = workspace / "demo-backend"
+        frontend = workspace / "demo-frontend"
+        backend.mkdir()
+        frontend.mkdir()
+        self.project = backend
+        self.run_command("start", "--component", "backend", "--repository-url", "https://gitee.com/team/demo-backend.git")
+        backend_build = self.builds[-1]
+        self.project = frontend
+        self.run_command("start", "--component", "frontend", "--repository-url", "https://gitee.com/team/demo-frontend.git")
+        frontend_build = self.builds[-1]
+        self.assertEqual(backend_build["systemId"], frontend_build["systemId"])
+        self.assertTrue((frontend / "package.json").is_file())
+        self.assertTrue((frontend / "Dockerfile").is_file())
+        self.assertIn("base: '/" + backend_build["systemId"] + "/'",
+                      (frontend / "vite.config.ts").read_text())
+
+    def test_template_install_copies_fixed_templates_to_user_skill(self):
+        self.start_component("frontend")
+        installed = self.project / ".trae/skills/system-build/templates"
+        self.assertTrue((installed / "frontend-react-vite/package.json").is_file())
+        self.assertTrue((installed / "backend-spring-boot/pom.xml").is_file())
 
     def test_automatic_registration_failure_reuses_generated_system_and_repository(self):
         gitee = patch.object(workflow, "gitee_request", side_effect=[

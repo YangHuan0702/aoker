@@ -4,7 +4,6 @@ import com.aoker.platform.records.ApplicationIdentity;
 import com.aoker.platform.records.BuildWorkflowPolicy;
 import com.aoker.platform.records.PlatformRecord;
 import com.aoker.platform.records.PlatformRecordMapper;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.validation.Valid;
@@ -16,8 +15,6 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Instant;
 import java.util.Map;
-import java.util.Set;
-import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/cicd/builds")
@@ -27,18 +24,15 @@ public class CiCdController {
     private final ObjectMapper json;
     private final ApplicationIdentity identity;
     private final String apiToken;
-    private final String callbackToken;
 
     public CiCdController(PlatformRecordMapper records, JenkinsClient jenkins, ObjectMapper json,
                           ApplicationIdentity identity,
-                          @Value("${platform.ci.api-token:${PLATFORM_TOKEN:}}") String apiToken,
-                          @Value("${platform.ci.callback-token:${PLATFORM_CALLBACK_TOKEN:}}") String callbackToken) {
+                          @Value("${platform.ci.api-token:${PLATFORM_TOKEN:}}") String apiToken) {
         this.records = records;
         this.jenkins = jenkins;
         this.json = json;
         this.identity = identity;
         this.apiToken = apiToken;
-        this.callbackToken = callbackToken;
     }
 
     @PostMapping("/{buildId}/pushed")
@@ -121,49 +115,6 @@ public class CiCdController {
         }
     }
 
-    @PostMapping("/{buildId}/events")
-    @Transactional
-    public void event(@PathVariable("buildId") String buildId,
-                      @RequestHeader(value = "Authorization", required = false) String auth,
-                      @RequestBody DeployCallback event) {
-        checkCallback(auth);
-        ObjectNode build = readBuild(records.lockOne("builds", buildId));
-        identity.validateBuild(build);
-        for (JsonNode log : build.withArray("logs")) {
-            if (event.eventId() != null && event.eventId().equals(log.path("eventId").asText())) return;
-        }
-        if (BuildWorkflowPolicy.managed(build)) validateDeploymentEvent(build, event);
-        ObjectNode log = build.withArray("logs").addObject()
-                .put("eventId", event.eventId() == null ? UUID.randomUUID().toString() : event.eventId())
-                .put("time", event.timestamp() == null ? Instant.now().toString() : event.timestamp())
-                .put("level", event.level() == null ? "INFO" : event.level())
-                .put("stepId", event.stepId() == null ? "deploy" : event.stepId()).put("message", event.message());
-        if (event.exitCode() != null) log.put("exitCode", event.exitCode());
-        if (event.durationMs() != null) log.put("durationMs", event.durationMs());
-        if (event.request() != null) log.set("request", event.request());
-        if (event.response() != null) log.set("response", json.valueToTree(event.response()));
-        if (event.attemptId() != null) log.put("attemptId", event.attemptId());
-        boolean failed = Set.of("CD_FAILED", "FAILED").contains(event.status() == null ? "" : event.status());
-        if (event.stepId() != null && !event.stepId().isBlank()) {
-            String stageStatus = failed ? "FAILED" : event.exitCode() != null && event.exitCode() == 0 ? "SUCCESS" : "RUNNING";
-            PipelineSupport.step(build, event.stepId(), event.stepId()).put("phase", "PIPELINE")
-                    .put("status", stageStatus).put("updatedAt", Instant.now().toString());
-        }
-        if (failed) {
-            PipelineSupport.fail(build, "CD", event.message() == null ? "Helm deployment failed" : event.message());
-        } else if ("PUBLISHED".equals(event.status())) {
-            // Persist healthy CD before gateway work so gateway failures can be retried independently.
-            build.with("cd").put("status", "SUCCESS").put("completedAt", Instant.now().toString());
-            PipelineSupport.step(build, PipelineSupport.deploymentStep(build), "Helm 部署").put("status", "SUCCESS");
-            build.put("status", "GATEWAY_QUEUED");
-        } else if (event.status() != null) {
-            build.put("status", "CD_RUNNING");
-            build.with("cd").put("status", "RUNNING");
-        }
-        build.put("updatedAt", Instant.now().toString());
-        save(build);
-    }
-
     private Map<String, Object> accepted(ObjectNode build) {
         return Map.of("buildId", build.path("id").asText(), "systemId", build.path("systemId").asText(),
                 "appId", build.path("appId").asText(), "status", build.path("status").asText(),
@@ -187,49 +138,6 @@ public class CiCdController {
         if (build.hasNonNull("component") && !build.path("appId").asText().equals(request.appName())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Component image name must equal appId");
         }
-    }
-
-    @PostMapping("/{buildId}/status")
-    @Transactional
-    public Map<String, Object> status(@PathVariable("buildId") String buildId,
-                                       @RequestHeader(value = "Authorization", required = false) String auth,
-                                       @RequestBody Map<String, Object> body) {
-        checkCallback(auth);
-        ObjectNode stored = readBuild(records.lockOne("builds", buildId));
-        ObjectNode build = stored.deepCopy();
-        body.forEach((key, value) -> build.set(key, json.valueToTree(value)));
-        identity.checkImmutable(stored, build);
-        identity.validateBuild(build);
-        if (BuildWorkflowPolicy.managed(stored)) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Managed pipeline status must use deployment events");
-        }
-        build.put("updatedAt", Instant.now().toString());
-        save(build);
-        return Map.of("buildId", buildId, "status", build.path("status").asText());
-    }
-
-    private void validateDeploymentEvent(ObjectNode build, DeployCallback event) {
-        if (!PipelineSupport.verifiedCi(build)
-                || !Set.of("CD_QUEUED", "CD_RUNNING", "RUNNING").contains(build.path("status").asText())) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Deployment requires verified CI and an active deployment");
-        }
-        String attempt = build.path("cd").path("attemptId").asText();
-        if (!attempt.isBlank() && !attempt.equals(event.attemptId())) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Stale deployment attempt");
-        }
-        if (event.status() != null && !Set.of("RUNNING", "CD_RUNNING", "FAILED", "CD_FAILED", "PUBLISHED").contains(event.status())) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported deployment status");
-        }
-        if ("PUBLISHED".equals(event.status()) && (!"helm-health".equals(event.stepId()) || event.exitCode() == null || event.exitCode() != 0)) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Publication requires a successful deployment health check");
-        }
-    }
-
-    private void checkCallback(String auth) {
-        if (callbackToken != null && callbackToken.equals(apiToken)) {
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Configure a distinct PLATFORM_CALLBACK_TOKEN");
-        }
-        check(callbackToken, auth);
     }
 
     private ObjectNode readBuild(PlatformRecord row) {

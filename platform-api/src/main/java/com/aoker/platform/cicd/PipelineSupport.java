@@ -1,5 +1,6 @@
 package com.aoker.platform.cicd;
 
+import com.aoker.platform.records.BuildWorkflowPolicy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.http.HttpStatus;
@@ -58,7 +59,7 @@ final class PipelineSupport {
                 .put("systemId", build.path("systemId").asText());
         build.put("status", "CI_PENDING");
         resetStep(build, "ci-build", "Jenkins CI 构建");
-        resetStep(build, deploymentStep(build), "Helm 部署");
+        resetStep(build, deploymentStep(build), "Jenkins CD 部署");
         resetStep(build, "gateway-publish", "发布网关路由");
         for (JsonNode node : build.withArray("progress")) {
             if (Set.of("helm-upgrade", "helm-health").contains(node.path("id").asText())) {
@@ -69,7 +70,12 @@ final class PipelineSupport {
 
     static void queueCd(ObjectNode build) {
         if (!verifiedCi(build)) throw new ResponseStatusException(HttpStatus.CONFLICT, "Deployment requires verified CI");
-        build.putObject("cd").put("status", "PENDING").put("attemptId", UUID.randomUUID().toString());
+        JsonNode previous = build.path("cd");
+        ObjectNode cd = build.putObject("cd").put("status", "PENDING").put("attemptId", UUID.randomUUID().toString());
+        if ("JENKINS".equals(previous.path("provider").asText()) && previous.path("parameters").isObject()) {
+            cd.put("provider", "JENKINS").set("parameters", previous.path("parameters").deepCopy());
+            cd.set("servicePort", previous.path("servicePort"));
+        }
         build.put("status", "CD_QUEUED");
         for (JsonNode node : build.withArray("progress")) {
             if (Set.of(deploymentStep(build), "helm-upgrade", "helm-health", "gateway-publish").contains(node.path("id").asText())) {
@@ -107,5 +113,31 @@ final class PipelineSupport {
         }
         if (build.hasNonNull("ci")) return "CI";
         throw new ResponseStatusException(HttpStatus.CONFLICT, "Pre-CI development failures require a new build");
+    }
+
+    static void prepareRetry(ObjectNode build) {
+        String stage = PipelineSupport.retryStage(build);
+        if (stage.equals("CI") && build.hasNonNull("workflowPolicyVersion")) BuildWorkflowPolicy.verifyReady(build);
+        ObjectNode previous = build.deepCopy();
+        ObjectNode attempt = build.withArray("pipelineAttempts").addObject()
+                .put("time", Instant.now().toString()).put("stage", stage)
+                .put("status", previous.path("status").asText()).put("failure", previous.path("failure").asText());
+        if (previous.has("ci")) attempt.set("ci", previous.get("ci"));
+        if (previous.has("cd")) attempt.set("cd", previous.get("cd"));
+        if (previous.has("progress")) attempt.set("progress", previous.get("progress"));
+        switch (stage) {
+            case "CI" -> PipelineSupport.queueCi(build);
+            case "CD" -> PipelineSupport.queueCd(build);
+            case "GATEWAY" -> {
+                build.put("status", "GATEWAY_QUEUED");
+                PipelineSupport.step(build, "gateway-publish", "发布网关路由").put("status", "TODO");
+            }
+            default -> throw new IllegalStateException("Unknown retry stage");
+        }
+        build.put("retryCount", build.path("retryCount").asInt() + 1);
+        build.remove("failure");
+        build.remove("failedStage");
+        build.remove("completedAt");
+        PipelineSupport.log(build, "retry", "INFO", "中台提交重试，从 " + stage + " 阶段继续，第 " + build.path("retryCount").asInt() + " 次");
     }
 }

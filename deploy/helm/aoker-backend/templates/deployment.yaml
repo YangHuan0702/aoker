@@ -1,4 +1,4 @@
-{{- $ports := dict "platform-api" 8080 "gateway" 8081 "deploy-server" 8091 }}
+{{- $ports := dict "platform-api" 8080 "gateway" 8081 }}
 {{- range $name, $service := .Values.services }}
 {{- if $service.enabled }}
 ---
@@ -24,24 +24,10 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") $ | sha256sum }}
     spec:
-      {{- if eq $name "deploy-server" }}
-      serviceAccountName: {{ include "aoker.deployServiceAccount" $ }}
-      automountServiceAccountToken: true
-      {{- else }}
       automountServiceAccountToken: false
-      {{- end }}
       {{- with $.Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- if eq $name "deploy-server" }}
-      initContainers:
-        - name: install-helm
-          image: {{ $.Values.deployServer.helmImage | quote }}
-          command: ["/bin/sh", "-c", "cp /usr/bin/helm /tools/helm && chmod 0555 /tools/helm"]
-          volumeMounts:
-            - name: helm-tools
-              mountPath: /tools
       {{- end }}
       containers:
         - name: {{ $name }}
@@ -56,7 +42,7 @@ spec:
             {{- if eq $name "platform-api" }}
             - name: MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE
               value: readinessState,db
-            {{- range $key := list "DATABASE_PASSWORD" "PLATFORM_TOKEN" "PLATFORM_CALLBACK_TOKEN" "DEPLOY_SERVER_TOKEN" "JENKINS_TOKEN" }}
+            {{- range $key := list "DATABASE_PASSWORD" "PLATFORM_TOKEN" "JENKINS_API_TOKEN" }}
             - name: {{ $key }}
               valueFrom:
                 secretKeyRef:
@@ -66,18 +52,6 @@ spec:
             {{- else if eq $name "gateway" }}
             - name: PLATFORM_API_URI
               value: {{ include "aoker.url" (dict "root" $ "component" "platform-api") | quote }}
-            {{- else if eq $name "deploy-server" }}
-            - name: DEPLOY_CREATE_NAMESPACE
-              value: "false"
-            - name: HELM_BINARY
-              value: /tools/helm
-            {{- range $key := list "DEPLOY_SERVER_TOKEN" "PLATFORM_CALLBACK_TOKEN" }}
-            - name: {{ $key }}
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $.Values.existingSecret }}
-                  key: {{ $key }}
-            {{- end }}
             {{- end }}
             {{- with $service.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -99,35 +73,13 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml ($service.resources | default $.Values.resources) | nindent 12 }}
-          {{- if or (eq $name "deploy-server") $service.extraVolumeMounts }}
+          {{- with $service.extraVolumeMounts }}
           volumeMounts:
-            {{- if eq $name "deploy-server" }}
-            - name: helm-tools
-              mountPath: /tools
-            {{- end }}
-            {{- if and (eq $name "deploy-server") $.Values.deployServer.chartsClaim }}
-            - name: application-charts
-              mountPath: /charts
-              readOnly: true
-            {{- end }}
-            {{- with $service.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
-            {{- end }}
           {{- end }}
-      {{- if or (eq $name "deploy-server") $service.extraVolumes }}
+      {{- with $service.extraVolumes }}
       volumes:
-        {{- if eq $name "deploy-server" }}
-        - name: helm-tools
-          emptyDir: {}
-        {{- end }}
-        {{- if and (eq $name "deploy-server") $.Values.deployServer.chartsClaim }}
-        - name: application-charts
-          persistentVolumeClaim:
-            claimName: {{ $.Values.deployServer.chartsClaim }}
-        {{- end }}
-        {{- with $service.extraVolumes }}
         {{- toYaml . | nindent 8 }}
-        {{- end }}
       {{- end }}
       {{- with $.Values.nodeSelector }}
       nodeSelector:

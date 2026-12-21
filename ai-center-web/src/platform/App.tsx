@@ -18,15 +18,19 @@ export default function App(){
  const updateRecord=async(resource:string,id:string,patch:any)=>{if(!apiOnline){toast.error('平台 API 未连接，无法保存');return;}try{const updated=await persistPatch(resource,id,patch);setRecords(curr=>({...curr,[resource]:(curr[resource]||[]).map(x=>x.id===id?updated:x)}));toast.success('已保存');}catch{toast.error('保存失败，请确认平台 API 已启动');}};
  useEffect(()=>{void refreshRecords();const timer=window.setInterval(()=>void refreshRecords(),5000);return()=>window.clearInterval(timer);},[]);
  useEffect(()=>{const refreshRoutes=()=>fetch('/api/gateway/routes').then(r=>{if(!r.ok)throw new Error();return r.json()}).then((data:Array<Omit<Route,'status'> & {status:string}>)=>{setRoutes(data.map(r=>({...r,status:r.status==='PUBLISHED'?'已生效':'待发布'})));setGatewayApiOnline(true);}).catch(()=>{setRoutes([]);setGatewayApiOnline(false);});void refreshRoutes();const timer=window.setInterval(()=>void refreshRoutes(),5000);return()=>window.clearInterval(timer);},[]);
- const retryBuild = async (buildId: string) => {
+ const runBuildStage = async (buildId: string, stage: 'CI' | 'CD' | 'GATEWAY') => {
   try {
-   const response = await fetch(`/api/platform/builds/${encodeURIComponent(buildId)}/retry`, {method: 'POST'});
-   if (!response.ok) throw new Error();
+   const response = await fetch(`/api/platform/builds/${encodeURIComponent(buildId)}/stages/${stage}`, {method: 'POST'});
+   if (!response.ok) {
+    throw new Error(response.status === 409 ? '构建状态已变化或前置阶段尚未完成，请查看最新状态'
+     : response.status === 404 ? '构建记录不存在，请刷新列表' : '阶段触发失败，请检查中台服务');
+   }
    const updated = await response.json();
    setRecords(current => ({...current, builds: (current.builds || []).map(build => build.id === buildId ? updated : build)}));
-   toast.success('已提交重试，中台将从失败阶段继续');
-  } catch {
-   toast.error('重试未提交，请刷新构建状态后查看失败原因');
+   if (['CI_FAILED', 'CD_FAILED', 'GATEWAY_FAILED'].includes(updated.status)) toast.error(updated.failure || '阶段执行失败，请查看构建日志');
+   else toast.success(`${stage === 'GATEWAY' ? '网关发布' : stage} 已由中台处理，后续状态将自动刷新`);
+  } catch (error) {
+   toast.error(error instanceof Error ? error.message : '操作未提交，请查看构建状态');
    await refreshRecords();
   }
  };
@@ -47,6 +51,6 @@ export default function App(){
  {tab==='history'&&<Card title="发布记录"><Empty description="发布历史接口尚未接入"/></Card>}
  <Modal title={editor?.id.startsWith('app-route')?'新增网关路由':'编辑路由'} open={!!editor} onCancel={()=>setEditor(null)} onOk={()=>form.validateFields().then(v=>save({...editor!,...v}))} okText="保存草稿"><Form form={form} layout="vertical"><Form.Item name="id" label="Route ID" rules={[{required:true}]}><Input disabled={!editor?.id.startsWith('app-route')}/></Form.Item><Form.Item name="host" label="Host 断言" rules={[{required:true}]}><Input/></Form.Item><Form.Item name="path" label="Path 断言"><Input/></Form.Item><Form.Item name="uri" label="上游 URI" rules={[{required:true}]}><Input/></Form.Item><Form.Item name="order" label="优先级"><Input type="number"/></Form.Item><Form.Item name="rate" label="限流 replenishRate（0 关闭）"><Input type="number"/></Form.Item><Form.Item name="retries" label="GET 重试次数"><Input type="number"/></Form.Item><Form.Item name="auth" label="SSO TokenRelay" valuePropName="checked"><Switch/></Form.Item><Form.Item name="circuitBreaker" label="Resilience4j 熔断"><Switch/></Form.Item><Form.Item name="enabled" label="启用路由" valuePropName="checked"><Switch/></Form.Item><Form.Item name="owner" label="负责人"><Input/></Form.Item></Form></Modal>
  </>;
- const pageContent=()=>page==='gateway'?gateway():<DataPages page={page} records={records} apiOnline={apiOnline} routeCount={routes.length} onUpdate={updateRecord} onRetryBuild={retryBuild} onCreate={async(resource,item)=>{if(!apiOnline){toast.error('平台 API 未连接，无法创建');return false;}try{const created=await persistCreate(resource,item);setRecords(curr=>({...curr,[resource]:[created,...(curr[resource]||[])]}));toast.success('已创建并保存');return true;}catch{toast.error('创建失败，请核对应用标识、系统与仓库配置');return false;}}} onNavigate={setPage}/>;
+ const pageContent=()=>page==='gateway'?gateway():<DataPages page={page} records={records} apiOnline={apiOnline} routeCount={routes.length} onUpdate={updateRecord} onRunBuildStage={runBuildStage} onCreate={async(resource,item)=>{if(!apiOnline){toast.error('平台 API 未连接，无法创建');return false;}try{const created=await persistCreate(resource,item);setRecords(curr=>({...curr,[resource]:[created,...(curr[resource]||[])]}));toast.success('已创建并保存');return true;}catch{toast.error('创建失败，请核对应用标识、系统与仓库配置');return false;}}} onNavigate={setPage}/>;
  return <>{context}<Layout className="shell"><Sider width={236} theme="light" className="sider"><div className="brand"><div className="brand-icon">AI</div><span>AI <b>中台</b></span></div><div className="workspace">平台控制台</div><Menu mode="inline" selectedKeys={[page]} items={menuItems} onClick={({key})=>setPage(key)}/><div className="sider-bottom"><div className="avatar">—</div><div><b>未登录</b><Text type="secondary" className="block">身份认证待接入</Text></div></div></Sider><Layout><Header className="topbar"><div><Text type="secondary">控制台</Text><span className="slash">/</span><b>{menuItems.find(x=>x.key===page)?.label as string}</b></div><Space><Input placeholder="搜索应用、构建…" prefix={<SearchOutlined/>} className="global-search"/><Badge status="default" text="身份认证未接入"/></Space></Header><Content className="content">{pageContent()}</Content></Layout></Layout></>;
 }

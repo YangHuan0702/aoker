@@ -10,13 +10,17 @@ database:
   url: jdbc:postgresql://postgresql.database.svc:5432/aoker
   username: aoker
 jenkins:
-  url: https://jenkins.example.com/job/common-ci/build
-
-deployServer:
-  targetNamespaces:
-    - name: aoker-apps
-      create: true
-  # chartsClaim: application-charts
+  url: https://jenkins.example.com/job/common-ci/buildWithParameters
+  username: yanghuan
+  cdUrl: http://124.222.172.18:8080/job/common-cd/buildWithParameters
+cd:
+  harborHost: "124.222.172.18:80"
+  harborProject: library
+  namespace: default
+  replicas: 1
+  frontendPort: 80
+  backendPort: 8080
+  servicePort: 0
 
 # Enable when the cluster has an Ingress controller and matching DNS/TLS.
 ingress:

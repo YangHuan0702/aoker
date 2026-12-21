@@ -11,7 +11,18 @@ database:
   url: jdbc:postgresql://postgresql:5432/aoker
   username: aoker
 jenkins:
-  url: https://jenkins.example.com/job/common-ci/build
+  url: https://jenkins.example.com/job/common-ci/buildWithParameters
+  username: ""
+  cdUrl: http://124.222.172.18:8080/job/common-cd/buildWithParameters
+cd:
+  harborHost: "124.222.172.18:80"
+  harborProject: library
+  namespace: default
+  replicas: 1
+  frontendPort: 80
+  backendPort: 8080
+  # 0 follows CONTAINER_PORT; set to 80 if the CD pipeline uses a fixed Service port.
+  servicePort: 0
 
 resources:
   requests:
@@ -44,31 +55,6 @@ services:
     extraVolumes: []
     extraVolumeMounts: []
     resources: {}
-  deploy-server:
-    enabled: true
-    replicas: 1
-    serviceName: deploy-server
-    image: {repository: aoker-deploy-server, tag: ""}
-    service: {type: ClusterIP, port: 8091}
-    extraEnv: []
-    extraVolumes: []
-    extraVolumeMounts: []
-    resources: {}
-
-deployServer:
-  helmImage: alpine/helm:3.17.3
-  serviceAccount:
-    create: true
-    name: ""
-  rbac:
-    create: true
-  # App charts may deploy resources only in these namespaces by default.
-  targetNamespaces:
-    - name: aoker-apps
-      create: true
-  # For local application Helm charts, mount a pre-populated PVC at /charts.
-  # OCI chart URLs work without this volume.
-  chartsClaim: ""
 
 ingress:
   enabled: false

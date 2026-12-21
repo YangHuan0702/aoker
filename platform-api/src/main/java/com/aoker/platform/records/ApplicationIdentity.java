@@ -68,6 +68,9 @@ public class ApplicationIdentity {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Build pathPrefix differs from registered application");
         }
         if (suppliedPrefix.isBlank() && !registeredPrefix.isBlank()) build.put("pathPrefix", registeredPrefix);
+        for (String field : List.of("namespace", "harborHost", "harborProject", "replicas", "containerPort", "servicePort")) {
+            if (!build.hasNonNull(field) && app.hasNonNull(field)) build.set(field, app.get(field));
+        }
         ObjectNode application = ((ObjectNode) app).deepCopy();
         application.put("repositoryUrl", build.path("repositoryUrl").asText(""));
         validateApplication(application);

@@ -8,5 +8,12 @@ data:
   DATABASE_URL: {{ .Values.database.url | quote }}
   DATABASE_USER: {{ .Values.database.username | quote }}
   JENKINS_URL: {{ .Values.jenkins.url | quote }}
-  DEPLOY_SERVER_URL: {{ include "aoker.url" (dict "root" . "component" "deploy-server") | quote }}
-  PLATFORM_CALLBACK_BASE_URL: {{ include "aoker.url" (dict "root" . "component" "platform-api") | quote }}
+  JENKINS_USERNAME: {{ .Values.jenkins.username | quote }}
+  JENKINS_CD_URL: {{ .Values.jenkins.cdUrl | quote }}
+  HARBOR_HOST: {{ .Values.cd.harborHost | quote }}
+  HARBOR_PROJECT: {{ .Values.cd.harborProject | quote }}
+  CD_NAMESPACE: {{ .Values.cd.namespace | quote }}
+  CD_REPLICAS: {{ .Values.cd.replicas | quote }}
+  CD_FRONTEND_PORT: {{ .Values.cd.frontendPort | quote }}
+  CD_BACKEND_PORT: {{ .Values.cd.backendPort | quote }}
+  CD_SERVICE_PORT: {{ .Values.cd.servicePort | quote }}

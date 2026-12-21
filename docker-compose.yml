@@ -12,19 +12,6 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
-  deploy-server:
-    build:
-      context: ./deploy-server
-      dockerfile: Dockerfile
-    environment:
-      DEPLOY_SERVER_TOKEN: ${DEPLOY_SERVER_TOKEN:-}
-      PLATFORM_CALLBACK_TOKEN: ${PLATFORM_CALLBACK_TOKEN:-}
-      HELM_BINARY: /tools/helm
-    ports: ["127.0.0.1:8091:8091"]
-    volumes:
-      - ~/.kube:/root/.kube:ro
-      - ~/.helm:/root/.helm:ro
-      - ${HELM_BINARY_PATH:?Set HELM_BINARY_PATH to the host Helm 3 binary}:/tools/helm:ro
-    restart: unless-stopped
+
 volumes:
   aoker-postgres:
