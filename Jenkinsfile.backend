@@ -12,11 +12,6 @@ pipeline {
         string(name: 'REGISTRY_PREFIX', defaultValue: '', description: 'Registry host/project, e.g. harbor.example.com/aoker')
         string(name: 'REGISTRY_CREDENTIALS_ID', defaultValue: 'aoker-registry', description: 'Jenkins username/password credential ID')
         string(name: 'IMAGE_TAG', defaultValue: '', description: 'Empty uses the checked-out Git commit')
-        booleanParam(name: 'DEPLOY_TO_K8S', defaultValue: false, description: 'Deploy after pushing both images; configure values and cluster Secrets first')
-        string(name: 'KUBECONFIG_CREDENTIALS_ID', defaultValue: 'aoker-kubeconfig', description: 'Jenkins secret-file credential containing kubeconfig')
-        string(name: 'K8S_NAMESPACE', defaultValue: 'aoker', description: 'Backend namespace')
-        string(name: 'RELEASE_NAME', defaultValue: 'aoker', description: 'Helm release name')
-        string(name: 'VALUES_FILE', defaultValue: 'deploy/helm/aoker-backend/values.example.yaml', description: 'Cluster-specific values file in this checkout')
     }
     stages {
         stage('Checkout') {
@@ -61,22 +56,6 @@ printf '%s' "$REGISTRY_PASSWORD" | docker login "$registry_host" --username "$RE
 export IMAGE_TAG="$BACKEND_IMAGE_TAG"
 export PUSH_IMAGES=true
 bash ci/build-backend-images.sh
-'''
-                }
-            }
-        }
-        stage('Deploy backend to Kubernetes') {
-            when { expression { params.DEPLOY_TO_K8S } }
-            steps {
-                withCredentials([file(credentialsId: params.KUBECONFIG_CREDENTIALS_ID, variable: 'KUBECONFIG')]) {
-                    sh '''#!/usr/bin/env bash
-set -euo pipefail
-helm lint deploy/helm/aoker-backend --values "$VALUES_FILE"
-helm upgrade --install "$RELEASE_NAME" deploy/helm/aoker-backend \
-  --namespace "$K8S_NAMESPACE" --create-namespace --values "$VALUES_FILE" \
-  --set-string global.imageRegistry="${REGISTRY_PREFIX%/}" \
-  --set-string global.imageTag="$BACKEND_IMAGE_TAG" \
-  --atomic --wait --timeout 10m
 '''
                 }
             }

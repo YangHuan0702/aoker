@@ -222,4 +222,34 @@ class PlatformRecordControllerTest {
         assertFalse(build.has("systemId"));
         assertEquals("legacy", build.path("appId").asText());
     }
+
+    @Test
+    void aiApplicationCreationPersistsInitialPromptSnapshotAtomically() throws Exception {
+        JsonNode created = controller.create("aiapps", json.readTree("""
+                {"id":"support-bot","name":"Support bot","modelId":"chat-v1",
+                 "systemPrompt":"Be helpful","knowledgeIds":["handbook"],"toolIds":["lookup"]}
+                """));
+        assertEquals(1, created.path("promptVersion").asInt());
+        verify(records).insert(argThat(row -> row.resource().equals("prompt_versions")
+                && row.id().equals("support-bot-v1")
+                && row.payload().contains("Be helpful") && row.payload().contains("lookup")));
+    }
+
+    @Test
+    void aiApplicationPromptChangesCreateNextImmutableVersion() throws Exception {
+        PlatformRecord stored = new PlatformRecord("aiapps", "support-bot", """
+                {"id":"support-bot","name":"Support bot","modelId":"chat-v1","systemPrompt":"Old prompt",
+                 "knowledgeIds":["handbook"],"toolIds":[],"promptVersion":3,"status":"DRAFT"}
+                """);
+        when(records.lockOne("aiapps", "support-bot")).thenReturn(stored);
+        JsonNode updated = controller.patch("aiapps", "support-bot", json.readTree("""
+                {"systemPrompt":"New prompt"}
+                """));
+        assertEquals(4, updated.path("promptVersion").asInt());
+        assertEquals("New prompt", updated.path("systemPrompt").asText());
+        verify(records).insert(argThat(row -> row.resource().equals("prompt_versions")
+                && row.id().equals("support-bot-v4") && row.payload().contains("New prompt")));
+        verify(records).upsert(argThat(row -> row.resource().equals("aiapps")
+                && row.payload().contains("\"promptVersion\":4")));
+    }
 }

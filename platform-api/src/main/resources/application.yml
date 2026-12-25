@@ -1,5 +1,14 @@
 server:
   port: 8080
+  servlet:
+    session:
+      timeout: 8h
+      tracking-modes: cookie
+      cookie:
+        name: aoker_session
+        path: /api
+        http-only: true
+        same-site: strict
 spring:
   application:
     name: platform-api
@@ -9,11 +18,20 @@ spring:
     password: ${DATABASE_PASSWORD:aoker}
     driver-class-name: org.postgresql.Driver
 platform:
+  ai:
+    model-allowed-hosts: ${AI_MODEL_ALLOWED_HOSTS:}
+    tool-allowed-hosts: ${AI_TOOL_ALLOWED_HOSTS:}
+    mcp-allowed-hosts: ${AI_MCP_ALLOWED_HOSTS:}
   ci:
     jenkins-url: ${JENKINS_URL:http://124.222.172.18:8080/job/common-ci/buildWithParameters}
     jenkins-username: ${JENKINS_USERNAME:}
     jenkins-api-token: ${JENKINS_API_TOKEN:${JENKINS_TOKEN:}}
     api-token: ${PLATFORM_TOKEN:}
+    editor-token: ${PLATFORM_EDITOR_TOKEN:}
+    viewer-token: ${PLATFORM_VIEWER_TOKEN:}
+    tenant-tokens: ${PLATFORM_TENANT_TOKENS:}
+    tenant-id: ${PLATFORM_TENANT_ID:default}
+    route-token: ${PLATFORM_ROUTE_TOKEN:}
     poll-ms: ${CI_POLL_MS:5000}
   cd:
     jenkins-url: ${JENKINS_CD_URL:http://124.222.172.18:8080/job/common-cd/buildWithParameters}

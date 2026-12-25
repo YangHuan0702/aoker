@@ -51,7 +51,8 @@ public class GatewayPublisher {
         String host = build.path("gatewayHost").asText(systemId + ".apps.local");
         String uri = "http://" + appId + "." + build.path("namespace").asText("default") + ".svc:" + build.path("servicePort").asInt(80);
         GatewayRoute route = new GatewayRoute(routeId, host, routePath, uri, backend ? 5 : 10,
-                true, true, 100, 2, true, "PUBLISHED", build.path("owner").asText("platform"), 1);
+                true, true, 100, 2, true, "PUBLISHED", build.path("owner").asText("platform"), 1,
+                build.path("tenantId").asText("default"));
         if (routes.publishDeployment(route) == 0) {
             throw new IllegalStateException("Gateway route publication failed");
         }

@@ -2,6 +2,8 @@
 
 AI 中台负责记录应用构建生命周期，并在代码推送后自动触发 Jenkins CI、独立 Jenkins CD Pipeline 和网关发布。用户电脑上的 Agent 负责生成代码、自检、推送 Gitee 和上报 CI 前的日志。推送完成后，Agent 每 5 秒查询中台对应构建记录，等待完成状态。
 
+控制台同时提供 AI 能力工作区，覆盖模型接入、AI 应用与 Prompt 版本、知识库向量检索、受控 HTTP 工具、单样例评测和调用观测。AI 能力由 platform-api 统一代理，模型和工具凭据通过运行环境变量引用。
+
 ## 项目结构
 
 ```text
@@ -9,12 +11,11 @@ ai-center-web/                         React + TypeScript + Vite 控制台
 platform-api/                          平台 API、CI/CD 编排、构建日志和网关控制面
 gateway/                               Spring Cloud Gateway 数据面
 pom.xml                                两个后端服务共用的 Maven 父工程
-deploy/helm/aoker-backend/              平台 API 和网关的 Kubernetes Helm chart
-Jenkinsfile.backend                    后端校验、镜像构建推送及可选部署
+Jenkinsfile.backend                    后端校验、镜像构建与推送
 skills/build-system/                   分发给用户的新建与维护 Skill
 ```
 
-应用统一由 Jenkins 的 `common-ci` 构建镜像，再由独立的 `common-cd` 部署到 Kubernetes；platform-api 负责参数、状态轮询、失败重试与网关编排。原 deploy-server 模块及部署回调接口已移除。升级已有环境见 [升级说明](deploy/helm/aoker-backend/README.md#从旧版本升级)。
+应用统一由 Jenkins 的 `common-ci` 构建镜像，再由独立的 `common-cd` 部署到 Kubernetes；platform-api 负责参数、状态轮询、失败重试与网关编排。原 deploy-server 模块及部署回调接口已移除。
 
 ## CI/CD 链路
 
@@ -68,6 +69,50 @@ Jenkins 的 `script returned exit code 1` 仅表示脚本执行失败，定位�
 
 `JENKINS_CD_URL` 默认 `http://124.222.172.18:8080/job/common-cd/buildWithParameters`，CI 与 CD 共用 `JENKINS_USERNAME` 和 `JENKINS_API_TOKEN` 的 Basic 认证。部署期间的 Kubernetes 凭据、资源创建和 rollout 就绪检查由该 Pipeline 管理，Agent 和平台 API 无需 kubeconfig、Helm 或 kubectl。CD Pipeline 应在资源部署成功且 rollout 就绪后才返回 SUCCESS。
 
+## AI 能力工作区
+
+控制台左侧的模型服务、AI 应用、知识库、工具中心、评测与观测和调用记录组成首版 AI 服务工作区。
+
+- 模型服务登记 OpenAI 兼容 API 根地址、模型名、模型类型和密钥环境变量名。platform-api 通过 `POST /api/ai/chat/completions` 转发对话请求，`POST /api/ai/apps/{appId}/chat` 按 AI 应用配置执行 Prompt，并对绑定的知识库做向量检索增强。
+- AI 应用保存 system Prompt、chat 模型和知识库绑定。每次模型、Prompt、工具或知识库绑定变更都会生成 `prompt_versions` 记录。
+- 知识库接受文本内容，按约 900 字符切分后调用 embedding 模型生成向量。`POST /api/ai/knowledge/{knowledgeId}/search` 返回相似度最高的文档片段。
+- 工具中心登记 HTTP POST 工具，调用入口为 `POST /api/ai/tools/{toolId}/invoke`。为降低 SSRF 风险，目标域名必须加入 `AI_TOOL_ALLOWED_HOSTS`。
+- 选择评测应用后，每批可运行 1 至 50 条独立样例，逐条查看输出、失败记录并人工评分。调用记录按模型登记的每百万 token 美元价格与上游 usage 估算成本。每日 token 限额按 UTC 日期检查，属于估算性限制，并发请求或上游用量缺失可能造成超额。
+
+模型凭据通过 `secretEnv` 字段引用服务端变量，例如 `OPENAI_API_KEY`。变量值只配置在 platform-api 运行环境或 Kubernetes Secret 中。所有模型上游域名必须加入逗号分隔的 `AI_MODEL_ALLOWED_HOSTS`，工具目标域名使用 `AI_TOOL_ALLOWED_HOSTS`。两项允许列表默认为空，未配置时请求会被拒绝。示例模型记录如下：
+
+```json
+{
+  "id": "team-chat",
+  "name": "团队对话模型",
+  "provider": "OpenAI-compatible",
+  "modelName": "provider-model-name",
+  "modelType": "chat",
+  "baseUrl": "https://api.example.com/v1",
+  "secretEnv": "TEAM_MODEL_API_KEY",
+  "status": "HEALTHY"
+}
+```
+
+### 登录和调用
+
+平台 API 和网关默认可配置相同的 `PLATFORM_TOKEN`，网关用它读取该令牌租户的已发布路由。多租户时应另配专供网关使用的 `PLATFORM_ROUTE_TOKEN`，详见下文。未配置平台令牌时管理接口返回 503。浏览器登录后仅保存 HttpOnly、SameSite Strict 的会话 ID，服务端会话最长 8 小时，退出时失效。多实例部署需要会话保持或共享会话存储。脚本调用管理接口使用 `Authorization: Bearer <PLATFORM_TOKEN>`。请启用 HTTPS，反向代理终止 TLS 时设置 `SERVER_SERVLET_SESSION_COOKIE_SECURE=true`。
+
+在「AI 应用」中配置模型并在线调试，检查 Prompt 历史后发布。选择「生成密钥」并立即复制到调用方的密钥存储。密钥只展示一次，服务端保存摘要、前缀和签发时间。轮换后旧密钥立即失效，撤回发布会停止外部调用。应用调用方仅需本应用的 Key，请勿分发管理员令牌。
+
+```bash
+curl -X POST "$PLATFORM_API_URL/v1/apps/$APP_ID/chat" \
+  -H "Authorization: Bearer $APP_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"请介绍接入步骤"}'
+```
+
+工具默认停用。只有明确允许 AI 调用、已启用且已绑定的工具才会提供给模型。参数使用 object Schema，检查顶层必填字段、属性类型和 additionalProperties。需要审批的工具调用会进入管理员审批队列，管理员批准后由平台执行并记录结果。
+
+知识库支持 TXT 和 Markdown 文本导入，向量保存在 JSONB 中，适合小规模试点。专业向量数据库和异步索引按当前迭代范围暂缓。平台已有管理员、编辑和只读角色、租户数据范围、流式输出及模型辅助自动评分，仍需结合实际部署做身份系统和供应商联调。
+
+### 应用交付参数
+
 | Jenkins 参数 | 来源和缺省值 |
 | --- | --- |
 | APP_NAME | 当前组件 appId，与 CI 镜像名一致 |
@@ -93,9 +138,7 @@ export PUSH_IMAGES=true
 bash ci/build-backend-images.sh
 ```
 
-在 Jenkins 中为本仓库使用 `Jenkinsfile.backend`，填写镜像仓库及凭据；该流水线先校验全部模块，再构建推送两个镜像，可通过 `DEPLOY_TO_K8S` 开启 Helm 发布。它与应用使用的 `common-ci`、`common-cd` 分开。
-
-Kubernetes 使用 `deploy/helm/aoker-backend` chart。先配置数据库、Secrets、镜像仓库及 Jenkins CI/CD 地址，再安装。详细配置、限制和命令见 [后端部署说明](deploy/helm/aoker-backend/README.md)。
+在 Jenkins 中为本仓库使用 `Jenkinsfile.backend`，填写镜像仓库及凭据；该流水线校验全部模块并构建推送两个中台镜像。集群安装和升级由现有平台运维发布流程负责，本仓库不再携带 Helm chart 或 kubeconfig 部署步骤。它与业务应用使用的 `common-ci`、`common-cd` 分开。
 
 ## 分发 Skill
 
@@ -136,3 +179,21 @@ python .trae/skills/system-build/scripts/platform_workflow.py resume --project-d
 平台记录 `skillVersion` 和 `workflowPolicyVersion`。CI 入口独立检查必需阶段、TODO、与提交绑定的命令检查结果，提交后的源码信息及流水线状态受服务端保护。发布需要中台查询到 Jenkins CD 成功且部署参数匹配。客户端上报的本地检查供流程核验，CI 构建结果及实际 commit 由平台直接查询 Jenkins 获取。
 
 Trae 适配依据其官方规则、Skill 与 Hook 配置文档，实际行为还取决于客户端版本、目录信任和 Hook 设置。可运行 `python -m unittest discover -s skills/build-system/tests -v` 验证安装、会话恢复、逐次注入、发布停止条件与检查命令行为。
+
+### 角色与治理
+
+可单独配置 `PLATFORM_EDITOR_TOKEN` 和 `PLATFORM_VIEWER_TOKEN`。管理员可以管理所有平台资源，编辑角色仅能写入 AI 工作区资源，只读角色只能读取。会话状态返回当前角色。审批队列及审批执行仅限管理员。
+
+在 `AI 应用` 配置中可绑定 MCP 服务。当前支持 MCP 2025-11-25 Streamable HTTP JSON-RPC `tools/list` 和 `tools/call`，需配置 `AI_MCP_ALLOWED_HOSTS`，MCP 凭据从服务端环境变量读取。其它传输类型和 OAuth 授权暂未支持。
+
+评测支持独立评测模型按 1–5 分返回 JSON 评分和理由，同时保留人工复核。自动评分是模型裁判结果，需要抽样复核，不能作为无误差的计量标准。工具设置为需要审批时，模型不能直接执行，调用会进入管理员审批队列，管理员批准后由平台即时执行。
+
+每日 token 限额使用数据库原子预留避免并发请求绕过，并在请求结束后按上游实际 usage 结算；供应商不返回 usage 时使用文本长度估算。流式接口端点为 `/v1/apps/{appId}/chat/stream`，返回 SSE。调试工作区也使用增量流式展示。
+
+虽然现在提供了管理员、编辑和只读令牌角色及按令牌配置的基础租户隔离，首版仍采用环境令牌，不包含外部身份提供商接入、用户目录和组织级审计合规。生产部署还需要按组织的身份系统补接 OIDC/SAML 和租户授权策略。
+
+租户隔离可通过 `PLATFORM_TENANT_TOKENS` 按环境注入每租户令牌、角色和 tenantId，例如 `{"team-a-admin":{"tenantId":"team-a","role":"PLATFORM_ADMIN"},"team-a-editor":{"tenantId":"team-a","role":"PLATFORM_EDITOR"},"team-b-viewer":{"tenantId":"team-b","role":"PLATFORM_VIEWER"}}`。租户令牌在服务端解析，平台记录在写入时自动带 tenantId，列表、单条读取、更新和删除按会话租户检查。旧记录缺少 tenantId 时归属 `default` 租户。原 `PLATFORM_TOKEN`、`PLATFORM_EDITOR_TOKEN` 和 `PLATFORM_VIEWER_TOKEN` 归属 `PLATFORM_TENANT_ID`，默认为 `default`。不要把环境令牌 JSON 提交到代码仓库。
+
+API 应用密钥的记录也带租户归属，公开聊天入口执行时按该应用的 tenantId 恢复数据隔离上下文。流式响应在异步写出线程中恢复同一租户上下文。配额账本以应用 ID 和 UTC 日期为主键，并以每日配置上限限制预留与结算。
+
+网关路由同样带有 tenantId，控制台查询、保存和发布均按当前租户约束。网关数据面需要读取所有租户的已发布路由，请为 platform-api 和 gateway 配置相同的独立 `PLATFORM_ROUTE_TOKEN`。该令牌仅供网关调用 `/api/gateway/routes/published`，不要发给控制台用户。未配置时 gateway 会回退到 `PLATFORM_TOKEN`，此时它只能拉取该令牌所属租户的路由。

@@ -20,7 +20,9 @@ public class PlatformRouteLocator implements RouteDefinitionLocator {
 
     public PlatformRouteLocator(WebClient.Builder builder,
                                 ApplicationEventPublisher events,
-                                @Value("${platform.control-plane-url:http://localhost:8080}") String controlPlaneUrl) {
+                                @Value("${platform.control-plane-url:http://localhost:8080}") String controlPlaneUrl,
+                                @Value("${PLATFORM_ROUTE_TOKEN:${PLATFORM_TOKEN:}}") String token) {
+        if (!token.isBlank()) builder.defaultHeaders(headers -> headers.setBearerAuth(token));
         this.client = builder.baseUrl(controlPlaneUrl).build();
         this.events = events;
     }

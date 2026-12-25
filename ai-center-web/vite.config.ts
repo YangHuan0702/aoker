@@ -9,6 +9,7 @@ export default defineConfig(({ mode }) => {
     server: {
       proxy: {
         '/api': apiTarget,
+        '/v1/apps': apiTarget,
       },
     },
   };

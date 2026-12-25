@@ -15,7 +15,7 @@ spring:
         - id: platform-api
           uri: ${PLATFORM_API_URI:http://localhost:8080}
           predicates:
-            - Path=/api/**
+            - Path=/api/**,/v1/apps/**
 platform:
   control-plane-url: ${PLATFORM_API_URI:http://localhost:8080}
   route-refresh-ms: ${ROUTE_REFRESH_MS:10000}

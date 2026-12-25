@@ -1,6 +1,0 @@
-apiVersion: v2
-name: aoker-backend
-description: Platform API and gateway; application CD is managed by Jenkins
-type: application
-version: 0.3.0
-appVersion: "0.1.0"
